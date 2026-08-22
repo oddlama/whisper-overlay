@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -34,8 +34,15 @@ pub enum UiAction {
     Connecting,
     Connected,
     Locking,
-    HideWindow,
+    /// `Some(id)` only takes effect while that dictation session is still the
+    /// current one, so a slow refine-and-type from a previous session cannot
+    /// close the overlay of the one the user just started.
+    HideWindow(Option<u64>),
     ShowWindow,
+    #[allow(dead_code)]
+    StatusMessage(String),
+    /// Refined text is staged and waiting for the next hotkey press to paste it.
+    Refined(u64, String),
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -160,7 +167,7 @@ async fn handle_connection(
                     ui_sender.send(UiAction::ShowWindow).await.unwrap();
                 }
                 ConnectionState::Disconnected => {
-                    ui_sender.send(UiAction::HideWindow).await.unwrap();
+                    ui_sender.send(UiAction::HideWindow(None)).await.unwrap();
                     continue;
                 }
             }
@@ -245,7 +252,13 @@ async fn handle_connection(
                         match message {
                             Ok(message) => {
                                 if message.get("segments").is_some() {
-                                    if message.get("kind") != Some(&json!("result")) {
+                                    // Local patch: upstream compared with != here, so a final
+                                    // "result" never cancelled the shutdown timer and every
+                                    // stop waited out the full flush timeout. Shut down as
+                                    // soon as the server sends the final result, or confirms
+                                    // there is none ("flush_done", local server patch).
+                                    let kind = message.get("kind");
+                                    if kind == Some(&json!("result")) || kind == Some(&json!("flush_done")) {
                                         // If this is a result message, and we have a running shutdown timer
                                         // (i.e. we want to disconnect), we use this as the final result.
                                         if let Some(ref timer) = shutdown_timer {
@@ -310,7 +323,7 @@ async fn handle_connection(
                             // If the server fails to respond within a short timeframe, we will force-kill.
                             let shutdown_tx_2 = shutdown_tx.clone();
                             let timer = runtime().spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(2000)).await;
+                                tokio::time::sleep(Duration::from_millis(4000)).await;
                                 println!("Server has not responded to flush, forcing disconnect now.");
                                 let _ = shutdown_tx_2.send(());
                             });
@@ -332,11 +345,10 @@ async fn handle_connection(
             println!("Disconnecting.");
         }
 
-        // Keep the window open for another 4 seconds if no other event takes priority
+        // Window remains open while spawn_virtual_keyboard refines text with Bonsai LLM
+        // and types via ydotool. Keyboard handler sends UiAction::HideWindow when done.
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(4000)) => {
-                ui_sender.send(UiAction::HideWindow).await.unwrap();
-            },
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {},
             _ = connection_receiver.changed() => {
                 connection_receiver.mark_changed();
                 // Early break so the request can be prioritized
@@ -366,6 +378,32 @@ async fn handle_hotkey(
                 // window will be hidden as soon as transcription task is finished
             }
         }
+    }
+}
+
+const DEFAULT_CONFIDENCE_RAMP: [&str; 5] =
+    ["#e60000", "#e67300", "#e5e600", "#73e600", "#00e600"];
+
+fn load_confidence_ramp() -> Vec<String> {
+    let path = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
+        })
+        .join("whisper-overlay")
+        .join("gradient.txt");
+
+    let stops: Vec<String> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .filter(|s| s.starts_with('#'))
+        .collect();
+
+    if stops.len() >= 2 {
+        stops
+    } else {
+        DEFAULT_CONFIDENCE_RAMP.iter().map(|s| s.to_string()).collect()
     }
 }
 
@@ -502,19 +540,37 @@ fn build_ui(app: &Application, opts: Command) {
         handle_hotkey(hotkey_receiver, connection_sender).await;
     }));
 
-    spawn_virtual_keyboard(virtual_keyboard_receiver).expect("Failed to spawn virutal keyboard");
+    spawn_virtual_keyboard(virtual_keyboard_receiver, ui_sender.clone()).expect("Failed to spawn virutal keyboard");
 
     // Ui updater
     glib::spawn_future_local(async move {
-        let keep_duration = Duration::from_millis(6000);
-        let mut line_history: Vec<(SystemTime, String)> = vec![];
+        // Local patch: history used to expire after 6s, so a long dictation
+        // scrolled away what had already been said. Keep every line of the
+        // session instead and clear it when the next session connects.
+        // Tracks whether text is on its way to the refine-and-type task. If a
+        // session ends without producing any (empty ASR result, flush_done),
+        // nothing would ever send HideWindow and the overlay stayed on screen.
+        let mut typing_pending = false;
+        // Bumped for every dictation. Late messages from an earlier session
+        // carry the id they were started with and are dropped.
+        let mut session_id: u64 = 0;
+        // (plain text, pango markup) per finalised utterance. The plain copy is
+        // only there to measure the rolling window in characters.
+        let mut line_history: Vec<(String, String)> = vec![];
+        // How much of the running dictation stays on screen. Older utterances
+        // drop off the front once the visible text passes this. Applies only to
+        // the live transcript; the refined text shown after a session is never
+        // truncated.
+        const HISTORY_CHARS: usize = 750;
 
+        // Word colours are picked from a low-to-high confidence ramp. The stops
+        // come from ~/.config/whisper-overlay/gradient.txt when it exists, so
+        // whisper-overlay-theme can re-tune them for whatever panel colour the
+        // Noctalia bar is using; the built-in ramp assumes a dark panel.
+        let ramp = load_confidence_ramp();
+        let ramp_refs: Vec<&str> = ramp.iter().map(|s| s.as_str()).collect();
         let gradient = colorgrad::CustomGradient::new()
-            .html_colors(&[
-                "#fe0000", "#fb3209", "#f74811", "#f35918", "#ef671e", "#ea7423", "#e67f28",
-                "#e18a2c", "#dc9430", "#d79e34", "#d1a738", "#cbb03b", "#c4b93d", "#bcc23e",
-                "#b2cc3d", "#a6d53a", "#97df36", "#82e92e", "#62f321", "#00ff00",
-            ])
+            .html_colors(&ramp_refs)
             .build()
             .expect("Could not build color gradient");
 
@@ -523,26 +579,14 @@ fn build_ui(app: &Application, opts: Command) {
                 UiAction::ModelResult(value) => {
                     match serde_json::from_value::<ModelResult>(value) {
                         Ok(res) => {
-                            let now = SystemTime::now();
-
-                            // Expire old history
-                            line_history.retain(|&(time, _)| {
-                                now.duration_since(time)
-                                    .map_or(false, |x| x <= keep_duration)
-                            });
-
                             let mut to_type = "".to_string();
                             let mut line_markup = "".to_string();
-                            let mut markup = line_history
-                                .iter()
-                                .map(|(_, markup)| markup)
-                                .cloned()
-                                .collect::<Vec<String>>()
-                                .join("\n");
+                            let mut line_plain = "".to_string();
 
                             for (si, segment) in res.segments.iter().enumerate() {
                                 if si != 0 {
                                     line_markup += "\n";
+                                    line_plain += " ";
                                 }
 
                                 for (wi, word) in segment.words.iter().enumerate() {
@@ -553,11 +597,8 @@ fn build_ui(app: &Application, opts: Command) {
                                         &word.word
                                     };
 
-                                    //let rgba = color.to_rgba8();
-                                    //print!("{}", word.color(Rgb(rgba[0], rgba[1], rgba[2])));
-                                    //let _ = std::io::stdout().flush();
-
                                     to_type += &word;
+                                    line_plain += word;
                                     line_markup += &format!(
                                         "<span color=\"{fg}\">{text}</span>",
                                         fg = color.to_hex_string(),
@@ -568,29 +609,73 @@ fn build_ui(app: &Application, opts: Command) {
                                 to_type = to_type.trim_end().to_string() + "\n";
                             }
 
-                            if !markup.is_empty() {
-                                markup += "\n";
+                            // Local patch: the HUD shows the whole train of thought,
+                            // not just the sentence in flight -- committed utterances
+                            // in front, the live preview last, trimmed from the front
+                            // to HISTORY_CHARS.
+                            let mut visible = line_plain.chars().count();
+                            let mut start = 0;
+                            for (plain, _) in line_history.iter().rev() {
+                                let len = plain.chars().count() + 1;
+                                if visible + len > HISTORY_CHARS {
+                                    break;
+                                }
+                                visible += len;
+                                start += 1;
+                            }
+                            let keep = line_history.len() - start;
+
+                            let mut markup = line_history[keep..]
+                                .iter()
+                                .map(|(_, m)| m.as_str())
+                                .collect::<Vec<&str>>()
+                                .join(" ");
+                            if !markup.is_empty() && !line_markup.is_empty() {
+                                markup += " ";
                             }
                             markup += &line_markup;
-                            live_text.set_markup(&markup);
+                            // The final "result" repeats every segment of the whole
+                            // session; re-rendering it would dump the entire
+                            // dictation into the HUD at once, ignoring the rolling
+                            // window. Leave the display alone -- the refined text
+                            // replaces it a moment later.
+                            if res.kind != "result" {
+                                live_text.set_markup(&markup);
+                            }
 
-                            // Add line to history if we have a result
-                            if res.kind == "result" {
-                                if !to_type.is_empty() {
-                                    let _ = virtual_keyboard_sender.send(to_type).await;
+                            match res.kind.as_str() {
+                                // A finalised utterance: commit it so the next live
+                                // preview does not wipe it off the HUD.
+                                "utterance" => {
+                                    if !line_plain.trim().is_empty() {
+                                        line_history.push((line_plain, line_markup));
+                                    }
                                 }
-                                line_history.push((now, line_markup))
+                                // End of the session: the server sends every segment
+                                // of it, so this is what gets refined and typed.
+                                "result" => {
+                                    if !to_type.trim().is_empty() {
+                                        typing_pending = true;
+                                        let _ = virtual_keyboard_sender.send((session_id, to_type)).await;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         Err(e) => eprintln!("error: ignoring invalid model result data: {e}"),
                     }
                 }
-                UiAction::HideWindow => {
+                UiAction::HideWindow(id) => {
+                    if id.is_some_and(|id| id != session_id) {
+                        continue;
+                    }
+                    typing_pending = false;
                     window.set_visible(false);
                     window.queue_draw();
                     live_text.set_markup("");
                 }
                 UiAction::ShowWindow => {
+                    session_id = session_id.wrapping_add(1);
                     // Just don't ask, this is not an oversight!
                     // If the window is not toggled, on, off, on, it won't show the first time.
                     // This is somehow related to hiding the window in connect_realize.
@@ -601,6 +686,13 @@ fn build_ui(app: &Application, opts: Command) {
                     status_label.queue_draw();
                 }
                 UiAction::Disconnected(reason) => {
+                    if !typing_pending {
+                        // Nothing to type: dismiss the overlay here, since the
+                        // typing task will never send HideWindow.
+                        window.set_visible(false);
+                        window.queue_draw();
+                        live_text.set_markup("");
+                    }
                     let mut message = "<span color='gray'></span> Disconnected".to_string();
                     if let Some(reason) = reason {
                         message += &format!(" <span color='gray'>{}</span>", reason);
@@ -617,7 +709,27 @@ fn build_ui(app: &Application, opts: Command) {
                     status_label.queue_draw();
                 }
                 UiAction::Connected => {
+                    line_history.clear();
                     status_label.set_markup("<span color='#4ab0fa'></span> Connected");
+                    status_label.queue_draw();
+                }
+                UiAction::StatusMessage(msg) => {
+                    live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
+                    status_label.set_markup(&format!("<span color='#b2cc3d'></span> {msg}"));
+                    live_text.queue_draw();
+                    status_label.queue_draw();
+                }
+                UiAction::Refined(id, text) => {
+                    if id != session_id {
+                        continue;
+                    }
+                    // The refined text is typed immediately after this; showing it
+                    // here just lets the user see what the LLM changed. HideWindow
+                    // follows once typing is done.
+                    let escaped = glib::markup_escape_text(&text);
+                    live_text.set_markup(&format!("<span color='#e3e6eb'>{escaped}</span>"));
+                    status_label.set_markup("<span color='#b2cc3d'>\u{f444}</span> Refined");
+                    live_text.queue_draw();
                     status_label.queue_draw();
                 }
             }

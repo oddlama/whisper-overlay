@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -149,11 +149,40 @@ pub fn spawn_virtual_keyboard(
 
             // Aim the text at the window the dictation was started from, then
             // give focus back to wherever the user has moved on to.
-            let interrupted = refocus_target_window();
+            let target = target_window_id();
+            let previous = focused_window_id();
+            let aim = aim_at_target(target, previous);
+
             store_in_clipboard_history(&refined_text);
-            type_text(&format!("{refined_text} "));
-            if let Some(window_id) = interrupted {
-                focus_window(window_id);
+
+            match aim {
+                // Nothing was aimed at (no window focused at key-down): type
+                // where focus is, which is the pre-targeting behaviour.
+                Aim::Untargeted => type_text(&format!("{refined_text} ")),
+                Aim::Landed => {
+                    type_text(&format!("{refined_text} "));
+                    // ydotool exits once it has written to uinput, not once the
+                    // compositor has delivered the keys. Handing focus back
+                    // immediately drops the tail of a long dictation into the
+                    // window the user moved to.
+                    settle_after_typing(refined_text.len());
+                    if let (Some(target), Some(previous)) = (target, previous) {
+                        // Only hand back if the target still holds focus: if
+                        // something else grabbed it meanwhile, forcing focus
+                        // elsewhere would fight the user.
+                        if previous != target && focused_window_id() == Some(target) {
+                            focus_window(previous);
+                        }
+                    }
+                }
+                // The target is unreachable (closed, or focus refused to land).
+                // Typing now would spray the dictation into an unrelated window,
+                // so put it on the clipboard instead and say so.
+                Aim::Missed => {
+                    eprintln!("could not reach the target window; text left on the clipboard");
+                    copy_to_clipboard(&refined_text);
+                    notify_clipboard_fallback(&refined_text);
+                }
             }
 
             let _ = ui_sender.send(UiAction::HideWindow(Some(session_id))).await;
@@ -163,31 +192,44 @@ pub fn spawn_virtual_keyboard(
     Ok(())
 }
 
-/// Refocus the window the dictation was started from.
+/// Outcome of pointing focus at the window the dictation was started from.
+enum Aim {
+    /// The target holds focus; it is safe to type.
+    Landed,
+    /// No target was recorded -- type wherever focus happens to be.
+    Untargeted,
+    /// A target was recorded but focus would not land on it.
+    Missed,
+}
+
+/// Put focus on the window the dictation was started from.
 ///
 /// Typing goes to whatever holds focus at that moment, so anything that stole
 /// focus while the user was speaking would swallow the text. stt-toggle records
 /// the window id at key-down; this puts it back before a single character is
-/// typed. A missing file or a window that has since closed is not an error --
-/// in that case the text goes wherever focus currently is, as before.
+/// typed.
 ///
-/// Returns the window that had focus just now, when it is not the target, so
-/// the caller can hand focus back after typing. Without that, dictating into a
-/// window on another workspace drags the user off whatever they had moved on
-/// to.
-fn refocus_target_window() -> Option<u64> {
+/// A missing record is not an error -- the text then goes wherever focus
+/// currently is, as before. A record that cannot be focused *is*: typing into
+/// an unrelated window is worse than not typing, so the caller falls back to
+/// the clipboard.
+fn aim_at_target(target: Option<u64>, previous: Option<u64>) -> Aim {
+    let Some(target) = target else {
+        return Aim::Untargeted;
+    };
+    if previous == Some(target) {
+        return Aim::Landed;
+    }
+    if focus_window(target) {
+        Aim::Landed
+    } else {
+        Aim::Missed
+    }
+}
+
+fn target_window_id() -> Option<u64> {
     let contents = fs::read_to_string(state_dir().join("target-window")).ok()?;
-    let target: u64 = contents.trim().parse().ok()?;
-
-    let current = focused_window_id();
-    if current == Some(target) {
-        return None;
-    }
-
-    if !focus_window(target) {
-        return None;
-    }
-    current
+    contents.trim().parse().ok()
 }
 
 fn focused_window_id() -> Option<u64> {
@@ -199,26 +241,62 @@ fn focused_window_id() -> Option<u64> {
     json.get("id")?.as_u64()
 }
 
+/// How long to wait for the compositor to actually hand focus over.
+///
+/// niri applies focus asynchronously and the client has to process focus-in
+/// before its text field will accept keys; a heavier toolkit (Chromium,
+/// Electron, Wine) needs noticeably longer than a native one. The old fixed
+/// 120ms sleep was a guess that a slow client lost, which is what made
+/// dictation land in the wrong window "sometimes". Poll for the real state
+/// instead.
+const FOCUS_TIMEOUT: Duration = Duration::from_millis(1200);
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Grace period after focus is confirmed, for the client to wire up its input
+/// method. Confirmation only proves the compositor moved focus, not that the
+/// application is ready to receive.
+const FOCUS_SETTLE: Duration = Duration::from_millis(90);
+
+/// Focus a window and wait until the compositor confirms it, or give up.
 fn focus_window(window_id: u64) -> bool {
     let status = Command::new("niri")
         .args(["msg", "action", "focus-window", "--id", &window_id.to_string()])
         .status();
     match status {
-        Ok(status) if status.success() => {
-            // Focus changes are applied asynchronously by the compositor; acting
-            // immediately can still race the previous window.
-            std::thread::sleep(Duration::from_millis(120));
-            true
-        }
+        Ok(status) if status.success() => {}
         Ok(_) => {
             eprintln!("window {window_id} is gone, leaving focus where it is");
-            false
+            return false;
         }
         Err(e) => {
             eprintln!("could not focus window {window_id}: {e}");
-            false
+            return false;
         }
     }
+
+    let deadline = Instant::now() + FOCUS_TIMEOUT;
+    loop {
+        if focused_window_id() == Some(window_id) {
+            std::thread::sleep(FOCUS_SETTLE);
+            return true;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("focus never landed on window {window_id} within {FOCUS_TIMEOUT:?}");
+            return false;
+        }
+        std::thread::sleep(FOCUS_POLL_INTERVAL);
+    }
+}
+
+/// Wait for the typed keys to drain before letting focus move again.
+///
+/// `ydotool` exits once it has written the events to its uinput device, which
+/// is well before the compositor has delivered them to the client. Handing
+/// focus back at that moment drops the tail of a long dictation into whatever
+/// the user moved on to. `type -d 1` spends ~1ms per keystroke, so scale the
+/// wait with the payload and keep a floor for short ones.
+fn settle_after_typing(chars: usize) {
+    let millis = (120 + chars).min(600) as u64;
+    std::thread::sleep(Duration::from_millis(millis));
 }
 
 /// Push the dictation into cliphist so it shows up in the Mod+V history.
@@ -241,6 +319,37 @@ fn store_in_clipboard_history(text: &str) {
     if let Err(e) = result {
         eprintln!("could not add dictation to clipboard history: {e}");
     }
+}
+
+/// Put the dictation on the live clipboard.
+///
+/// Only used when the text could not be typed into its target window --
+/// dictating normally must not clobber whatever the user has copied, which is
+/// why the happy path uses `cliphist store` instead.
+fn copy_to_clipboard(text: &str) {
+    let result = Command::new("wl-copy")
+        .arg("--")
+        .arg(text)
+        .status();
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("wl-copy exited with {status}"),
+        Err(e) => eprintln!("could not copy dictation to the clipboard: {e}"),
+    }
+}
+
+/// Tell the user where the text went when it could not be typed.
+fn notify_clipboard_fallback(text: &str) {
+    let preview: String = text.chars().take(60).collect();
+    let ellipsis = if text.chars().count() > 60 { "..." } else { "" };
+    let _ = Command::new("notify-send")
+        .args([
+            "--app-name=whisper-overlay",
+            "--icon=audio-input-microphone",
+            "Dictation copied to clipboard",
+            &format!("Target window was gone -- paste it: {preview}{ellipsis}"),
+        ])
+        .status();
 }
 
 fn state_dir() -> PathBuf {

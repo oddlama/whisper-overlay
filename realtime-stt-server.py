@@ -78,6 +78,13 @@ def handle_client(conn, addr):
     try:
         logger.info(f'{tag} Connected to client')
         init = recv_message(conn)
+        if not isinstance(init, dict) or "mode" not in init:
+            # A bare TCP connect that closes without sending an init frame:
+            # recv_message returns None (or raw bytes). hud-stt-heal's liveness
+            # probe does exactly this every 30s, and subscripting it dumped a
+            # TypeError traceback into the journal on every pass.
+            logger.info(f'{tag} no init message, treating as a liveness probe')
+            return
         logger.info(f'{tag} Client requested mode {init["mode"]}')
         client.mode = init["mode"]
         client.is_true_client = init["mode"] == "stream"

@@ -367,7 +367,7 @@ fn state_dir() -> PathBuf {
 /// niri-focused windows; ydotool's uinput virtual device does.
 fn type_text(payload: &str) {
     let result = Command::new("ydotool")
-        .args(["type", "-d", "1", "--file", "-"])
+        .args(["type", "-H", "1", "-d", "1", "--file", "-"])
         .stdin(Stdio::piped())
         .spawn()
         .and_then(|mut child| {

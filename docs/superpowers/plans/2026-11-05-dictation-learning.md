@@ -60,7 +60,7 @@ fn replaces_grock_and_not_grocking() {
 
 - [ ] **Step 2: Run the test**
 
-Run: `cargo test --lib replaces_grock_and_not_grocking -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay replaces_grock_and_not_grocking -- --test-threads=8`
 Expected: FAIL, `apply_patterns` is not defined.
 
 - [ ] **Step 3: Implement `apply_patterns` and `glossary_suffix`**
@@ -69,7 +69,7 @@ Split on whitespace. Replace a token only when its alphanumeric core matches `ke
 
 - [ ] **Step 4: Run the test**
 
-Run: `cargo test --lib replaces_grock_and_not_grocking -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay replaces_grock_and_not_grocking -- --test-threads=8`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -115,7 +115,7 @@ fn quarantined_and_contextual_terms() {
 
 - [ ] **Step 2: Run the test**
 
-Run: `cargo test --lib one_word_grock_is_typed_with_trailing_space quarantined_and_contextual_terms -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay one_word_grock_is_typed_with_trailing_space quarantined_and_contextual_terms -- --test-threads=8`
 Expected: FAIL
 
 - [ ] **Step 3: Wire the call**
@@ -124,7 +124,7 @@ In `spawn_virtual_keyboard`, replace each token through `surface_for_token` befo
 
 - [ ] **Step 4: Run the test**
 
-Run: `cargo test --lib -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay -- --test-threads=8`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -191,7 +191,7 @@ fn small_edit_ignores_judge_pairs_and_keeps_grammar() {
 
 - [ ] **Step 2: Run the tests**
 
-Run: `cargo test --lib grock_to_grok_keeps_audio_and_surface rewrite_keeps_the_close_pair_and_drops_audio garbage_judge_does_not_erase_the_aligner small_edit_ignores_judge_pairs_and_keeps_grammar -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay grock_to_grok_keeps_audio_and_surface rewrite_keeps_the_close_pair_and_drops_audio garbage_judge_does_not_erase_the_aligner small_edit_ignores_judge_pairs_and_keeps_grammar -- --test-threads=8`
 Expected: FAIL
 
 - [ ] **Step 3: Implement the decision**
@@ -200,7 +200,7 @@ Tokenize on whitespace. A swap of tokens at least 3 characters with similarity a
 
 - [ ] **Step 4: Run the tests**
 
-Run: `cargo test --lib -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay -- --test-threads=8`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -269,7 +269,7 @@ fn expired_lesson_teaches_nothing() {
 
 - [ ] **Step 2: Run the tests**
 
-Run: `cargo test --lib two_dictations_join_before_one_user_record user_record_text_is_joined voice_notes_does_not_open_a_lesson expired_lesson_teaches_nothing -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay two_dictations_join_before_one_user_record user_record_text_is_joined voice_notes_does_not_open_a_lesson expired_lesson_teaches_nothing -- --test-threads=8`
 Expected: FAIL, `close_pending` is not defined.
 
 - [ ] **Step 3: Implement the watcher**
@@ -280,7 +280,7 @@ Merge the decision into the shared file: spelling patterns use `surface` as the 
 
 - [ ] **Step 4: Run the tests**
 
-Run: `cargo test --lib -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay -- --test-threads=8`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -326,7 +326,7 @@ Add `prune_hearing_dir` test: 201 files leave 200 and the oldest name is gone.
 
 - [ ] **Step 2: Run the tests**
 
-Run: `cargo test --lib wav_header_is_16khz_mono -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay wav_header_is_16khz_mono -- --test-threads=8`
 Expected: FAIL
 
 - [ ] **Step 3: Implement clip, judge, and HUD**
@@ -339,7 +339,7 @@ The judge system text is: `You compare a dictated line with the line the speaker
 
 - [ ] **Step 4: Run the tests**
 
-Run: `cargo test --lib -- --test-threads=8`
+Run: `cargo test --bin whisper-overlay -- --test-threads=8`
 Expected: PASS
 
 - [ ] **Step 5: Commit**

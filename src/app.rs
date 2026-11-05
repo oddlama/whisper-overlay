@@ -457,7 +457,7 @@ fn build_ui(app: &Application, opts: Command) {
 
     let main_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(5)
+        .spacing(4)
         .can_target(false)
         .can_focus(false)
         .focus_on_click(false)
@@ -472,12 +472,15 @@ fn build_ui(app: &Application, opts: Command) {
         .can_target(false)
         .can_focus(false)
         .focus_on_click(false)
+        .visible(false)
+        .max_width_chars(52)
         .build();
     live_text.add_css_class("live-text");
-    live_text.add_tick_callback(move |widget, _| {
-        widget.queue_draw();
-        glib::ControlFlow::Continue
-    });
+    // Do not add a per-frame tick that calls queue_draw(). While the HUD is
+    // mapped that schedules a new frame forever and pegs a core (~99%). The
+    // STT socket closes before refine-and-type hides the window, so
+    // hud-stt-heal reads that as a wedge and restarts the overlay.
+    // set_markup / the explicit queue_draw calls below already repaint.
     main_box.append(&live_text);
 
     let status_label = Label::builder()
@@ -485,6 +488,7 @@ fn build_ui(app: &Application, opts: Command) {
         .can_target(false)
         .can_focus(false)
         .focus_on_click(false)
+        .visible(false)
         .build();
     status_label.add_css_class("connection-status");
     main_box.append(&status_label);
@@ -498,7 +502,6 @@ fn build_ui(app: &Application, opts: Command) {
         .resizable(false)
         .can_target(false)
         .focusable(false)
-        .default_width(1600)
         .default_height(0)
         .child(&main_box)
         .build();
@@ -641,6 +644,13 @@ fn build_ui(app: &Application, opts: Command) {
                             // replaces it a moment later.
                             if res.kind != "result" {
                                 live_text.set_markup(&markup);
+                                if !line_plain.trim().is_empty() {
+                                    live_text.set_visible(true);
+                                    // The transcript is the panel. Drop the
+                                    // "connected" / lock line once words arrive.
+                                    status_label.set_markup("");
+                                    status_label.set_visible(false);
+                                }
                             }
 
                             match res.kind.as_str() {
@@ -654,6 +664,9 @@ fn build_ui(app: &Application, opts: Command) {
                                 // End of the session: the server sends every segment
                                 // of it, so this is what gets refined and typed.
                                 "result" => {
+                                    if line_history.is_empty() && !line_plain.trim().is_empty() {
+                                        line_history.push((line_plain.clone(), line_markup.clone()));
+                                    }
                                     if !to_type.trim().is_empty() {
                                         typing_pending = true;
                                         let _ = virtual_keyboard_sender.send((session_id, to_type)).await;
@@ -673,6 +686,9 @@ fn build_ui(app: &Application, opts: Command) {
                     window.set_visible(false);
                     window.queue_draw();
                     live_text.set_markup("");
+                    live_text.set_visible(false);
+                    status_label.set_markup("");
+                    status_label.set_visible(false);
                 }
                 UiAction::ShowWindow => {
                     session_id = session_id.wrapping_add(1);
@@ -692,47 +708,199 @@ fn build_ui(app: &Application, opts: Command) {
                         window.set_visible(false);
                         window.queue_draw();
                         live_text.set_markup("");
+                        live_text.set_visible(false);
+                        status_label.set_markup("");
+                        status_label.set_visible(false);
+                    } else if let Some(reason) = reason {
+                        status_label.set_markup(&format!(
+                            "<span color='gray'>{}</span>",
+                            glib::markup_escape_text(&reason)
+                        ));
+                        status_label.set_visible(true);
+                        status_label.queue_draw();
                     }
-                    let mut message = "<span color='gray'></span> Disconnected".to_string();
-                    if let Some(reason) = reason {
-                        message += &format!(" <span color='gray'>{}</span>", reason);
-                    }
-                    status_label.set_markup(&message);
-                    status_label.queue_draw();
                 }
                 UiAction::Connecting => {
                     status_label.set_markup("<span color='yellow'></span> Connecting");
+                    status_label.set_visible(true);
                     status_label.queue_draw();
                 }
                 UiAction::Locking => {
                     status_label.set_markup("<span color='orange'></span> Waiting for model lock");
+                    status_label.set_visible(true);
                     status_label.queue_draw();
                 }
                 UiAction::Connected => {
                     line_history.clear();
-                    status_label.set_markup("<span color='#4ab0fa'></span> Connected");
-                    status_label.queue_draw();
+                    live_text.set_markup("");
+                    live_text.set_visible(false);
                 }
                 UiAction::StatusMessage(msg) => {
                     live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
-                    status_label.set_markup(&format!("<span color='#b2cc3d'></span> {msg}"));
+                    live_text.set_visible(true);
+                    status_label.set_markup("");
+                    status_label.set_visible(false);
                     live_text.queue_draw();
-                    status_label.queue_draw();
                 }
                 UiAction::Refined(id, text) => {
                     if id != session_id {
                         continue;
                     }
-                    // The refined text is typed immediately after this; showing it
-                    // here just lets the user see what the LLM changed. HideWindow
-                    // follows once typing is done.
-                    let escaped = glib::markup_escape_text(&text);
-                    live_text.set_markup(&format!("<span color='#e3e6eb'>{escaped}</span>"));
-                    status_label.set_markup("<span color='#b2cc3d'>\u{f444}</span> Refined");
-                    live_text.queue_draw();
-                    status_label.queue_draw();
+                    // Reconstruct raw plain text and original markup from line_history
+                    let raw_plain = line_history
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(" ");
+                    let raw_markup = line_history
+                        .iter()
+                        .map(|(_, m)| m.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(" ");
+
+                    let diff_ratio = string_difference_ratio(&raw_plain, &text);
+
+                    // Only update the live_text in HUD if refined text is significantly different (> 5% difference).
+                    // When updating, preserve original HUD confidence colors by mapping original word colors onto refined text.
+                    if diff_ratio > 0.05 || live_text.text().is_empty() {
+                        let orig_words = extract_colored_words(&raw_markup);
+                        let refined_markup = format_refined_markup(&text, &orig_words);
+                        live_text.set_markup(&refined_markup);
+                        live_text.queue_draw();
+                    }
+                    if !text.trim().is_empty() {
+                        live_text.set_visible(true);
+                    }
+
+                    status_label.set_markup("");
+                    status_label.set_visible(false);
                 }
             }
         }
     });
+}
+
+#[derive(Debug, Clone)]
+struct ColoredWord {
+    text: String,
+    color: String,
+}
+
+fn extract_colored_words(markup: &str) -> Vec<ColoredWord> {
+    let mut words = Vec::new();
+    let mut rest = markup;
+    while let Some(start_idx) = rest.find("<span color=\"") {
+        let tag_start = start_idx + "<span color=\"".len();
+        rest = &rest[tag_start..];
+        if let Some(color_end) = rest.find("\">") {
+            let color = &rest[..color_end];
+            rest = &rest[color_end + 2..];
+            if let Some(text_end) = rest.find("</span>") {
+                let text = &rest[..text_end];
+                words.push(ColoredWord {
+                    text: text.to_string(),
+                    color: color.to_string(),
+                });
+                rest = &rest[text_end + "</span>".len()..];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    words
+}
+
+fn format_refined_markup(refined_text: &str, original_words: &[ColoredWord]) -> String {
+    if original_words.is_empty() {
+        let escaped = glib::markup_escape_text(refined_text);
+        return format!("<span color='#e3e6eb'>{escaped}</span>");
+    }
+
+    let default_color = "#e3e6eb";
+    let refined_tokens: Vec<&str> = refined_text.split_whitespace().collect();
+    let mut markup_parts = Vec::new();
+    let orig_count = original_words.len();
+
+    for (i, token) in refined_tokens.iter().enumerate() {
+        let clean_token = token
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+
+        let mut chosen_color: Option<&str> = None;
+        if !clean_token.is_empty() && orig_count > 0 {
+            let approx_idx = (i * orig_count) / refined_tokens.len().max(1);
+            for delta in 0..orig_count {
+                if approx_idx + delta < orig_count {
+                    let orig_clean = original_words[approx_idx + delta]
+                        .text
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase();
+                    if orig_clean == clean_token {
+                        chosen_color = Some(&original_words[approx_idx + delta].color);
+                        break;
+                    }
+                }
+                if delta <= approx_idx && (approx_idx - delta) < orig_count {
+                    let orig_clean = original_words[approx_idx - delta]
+                        .text
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase();
+                    if orig_clean == clean_token {
+                        chosen_color = Some(&original_words[approx_idx - delta].color);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let color = chosen_color.unwrap_or_else(|| {
+            let pos = (i * orig_count) / refined_tokens.len().max(1);
+            if pos < orig_count {
+                &original_words[pos].color
+            } else if let Some(last) = original_words.last() {
+                &last.color
+            } else {
+                default_color
+            }
+        });
+
+        let escaped_token = glib::markup_escape_text(token);
+        markup_parts.push(format!("<span color=\"{color}\">{escaped_token}</span>"));
+    }
+
+    markup_parts.join(" ")
+}
+
+fn levenshtein_distance(a: &[char], b: &[char]) -> usize {
+    let mut costs: Vec<usize> = (0..=b.len()).collect();
+    for (i, &ca) in a.iter().enumerate() {
+        let mut last_val = i + 1;
+        let mut prev_diag = i;
+        for (j, &cb) in b.iter().enumerate() {
+            let old_cost = costs[j + 1];
+            let cost = if ca == cb { 0 } else { 1 };
+            costs[j + 1] = (costs[j + 1] + 1)
+                .min(last_val + 1)
+                .min(prev_diag + cost);
+            prev_diag = old_cost;
+            last_val = costs[j + 1];
+        }
+    }
+    costs[b.len()]
+}
+
+fn string_difference_ratio(a: &str, b: &str) -> f64 {
+    let a_chars: Vec<char> = a.trim().chars().collect();
+    let b_chars: Vec<char> = b.trim().chars().collect();
+    if a_chars.is_empty() && b_chars.is_empty() {
+        return 0.0;
+    }
+    let max_len = std::cmp::max(a_chars.len(), b_chars.len());
+    if max_len == 0 {
+        return 0.0;
+    }
+    let distance = levenshtein_distance(&a_chars, &b_chars);
+    distance as f64 / max_len as f64
 }

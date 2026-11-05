@@ -14,6 +14,11 @@ import time
 import sys
 import threading
 
+# Client audio chunks can be hundreds of KB once the capture buffer coalesces.
+# 8 MiB is ~250s of 16 kHz s16le — anything larger is a desynced length prefix.
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+
+
 def send_message(sock, message):
     message_str = json.dumps(message)
     message_bytes = message_str.encode("utf-8")
@@ -21,20 +26,35 @@ def send_message(sock, message):
     sock.sendall(struct.pack("!I", message_length))
     sock.sendall(message_bytes)
 
+
+def recv_exact(sock, n):
+    """Read exactly n bytes. Returns None if the peer closes mid-frame."""
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
 def recv_message(sock):
-    length_bytes = sock.recv(4)
-    if not length_bytes or len(length_bytes) == 0:
+    length_bytes = recv_exact(sock, 4)
+    if not length_bytes:
         return None
     message_length = struct.unpack("!I", length_bytes)[0]
-    if message_length & 0x80000000 != 0:
-        # Raw audio data
-        message_length &= ~0x80000000
-        message_bytes = sock.recv(message_length)
+    is_audio = message_length & 0x80000000 != 0
+    message_length &= ~0x80000000
+    if message_length > MAX_MESSAGE_BYTES:
+        raise ValueError(f"message length {message_length} exceeds {MAX_MESSAGE_BYTES}")
+    message_bytes = recv_exact(sock, message_length)
+    if message_bytes is None:
+        return None
+    if is_audio:
         return message_bytes
-
-    message_bytes = sock.recv(message_length)
-    message_str = message_bytes.decode("utf-8")
-    return json.loads(message_str)
+    return json.loads(message_bytes.decode("utf-8"))
 
 class Client:
     def __init__(self, tag, conn):

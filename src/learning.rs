@@ -8,6 +8,8 @@ use serde::Deserialize;
 pub struct Pattern {
     pub key: String,
     pub surface: String,
+    /// `spelling`, `grammar`, or `capitalization`. A surface with no judge type is spelling.
+    pub kind: String,
 }
 
 /// Replace a whitespace token only when its alphanumeric core matches `key`.
@@ -241,6 +243,7 @@ fn global_patterns(file: &LearningFile) -> Vec<Pattern> {
         patterns.push(Pattern {
             key: key.clone(),
             surface: surface.clone(),
+            kind: "spelling".into(),
         });
     }
     for correction in &file.corrections {
@@ -253,6 +256,7 @@ fn global_patterns(file: &LearningFile) -> Vec<Pattern> {
         patterns.push(Pattern {
             key: correction.original.clone(),
             surface,
+            kind: "spelling".into(),
         });
     }
     patterns
@@ -626,6 +630,7 @@ fn take_pair(
                 decision,
                 pattern_key(original.trim()),
                 pattern_surface(preferred),
+                kind,
             );
             add_custom_words(decision, known, preferred);
             true
@@ -806,18 +811,27 @@ fn insert_known(known: &mut BTreeSet<String>, text: &str) {
     }
 }
 
-fn push_pattern(decision: &mut LessonDecision, key: String, surface: String) {
+pub(crate) fn correction_type_name(kind: &str) -> &'static str {
+    if kind.trim().eq_ignore_ascii_case("grammar") {
+        "grammar"
+    } else if kind.trim().eq_ignore_ascii_case("capitalization") {
+        "capitalization"
+    } else {
+        "spelling"
+    }
+}
+
+fn push_pattern(decision: &mut LessonDecision, key: String, surface: String, kind: &str) {
     if key.is_empty() || surface.is_empty() {
         return;
     }
-    if decision
-        .patterns
-        .iter()
-        .any(|pattern| pattern.key.eq_ignore_ascii_case(&key) && pattern.surface == surface)
-    {
+    let kind = correction_type_name(kind).to_string();
+    if decision.patterns.iter().any(|pattern| {
+        pattern.key.eq_ignore_ascii_case(&key) && pattern.surface == surface && pattern.kind == kind
+    }) {
         return;
     }
-    decision.patterns.push(Pattern { key, surface });
+    decision.patterns.push(Pattern { key, surface, kind });
 }
 
 fn pattern_key(token: &str) -> String {
@@ -1063,6 +1077,7 @@ mod tests {
         let patterns = vec![Pattern {
             key: "grock".into(),
             surface: "Grok".into(),
+            kind: "spelling".into(),
         }];
         assert_eq!(
             apply_patterns("Grock said grocking", &patterns),
@@ -1086,6 +1101,7 @@ mod tests {
         point_at_empty_learning_file();
         let d = decide_lesson("Grock", "Grok", 0);
         assert_eq!(d.patterns[0].surface, "Grok");
+        assert_eq!(d.patterns[0].kind, "spelling");
         assert_eq!(d.custom_words, vec!["grok".to_string()]);
         assert!(d.keep_audio);
     }
@@ -1152,10 +1168,11 @@ mod tests {
         apply_judge(&mut d, reply, true);
         assert!(d.patterns.iter().all(|pattern| pattern.key != "hello"));
         assert!(d.patterns.iter().all(|pattern| pattern.surface != "i"));
-        assert!(d
-            .patterns
-            .iter()
-            .any(|pattern| pattern.key == "mcdonald" && pattern.surface == "McDonald"));
+        assert!(d.patterns.iter().any(|pattern| {
+            pattern.key == "mcdonald"
+                && pattern.surface == "McDonald"
+                && pattern.kind == "capitalization"
+        }));
         assert!(d
             .quarantined
             .iter()

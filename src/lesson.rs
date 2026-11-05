@@ -1,12 +1,29 @@
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::learning::{decide_lesson, LessonDecision};
+use crate::app::UiAction;
+use crate::learning::{
+    apply_judge, correction_type_name, decide_lesson, parse_judge, LessonDecision,
+};
+
+/// At most this many files in the hearing directory. A clip is a wav plus a sidecar.
+const HEARING_CLIP_CAP: usize = 200;
+const JUDGE_SYSTEM: &str = r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line."#;
+
+/// Flushes happen before the typed line opens a lesson. Each buffer waits for that lesson.
+static FLUSHED_AUDIO: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+static STATUS_UI: Mutex<Option<mpsc::Sender<UiAction>>> = Mutex::new(None);
+static CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// How long a typed line waits for the next Grok user record.
 const LESSON_WINDOW_MS: u64 = 10 * 60 * 1000;
@@ -17,6 +34,7 @@ pub(crate) struct PendingLesson {
     pub(crate) session_dir: PathBuf,
     pub(crate) offset: u64,
     pub(crate) deadline_ms: u64,
+    pub(crate) pcm: Vec<u8>,
 }
 
 /// Voice Notes auto-submits, so there is no edit to learn.
@@ -104,18 +122,61 @@ pub(crate) fn close_pending(
     sent: &str,
     now_ms: u64,
 ) -> LessonDecision {
-    let typed = lessons
-        .iter()
-        .filter(|lesson| now_ms <= lesson.deadline_ms)
-        .map(|lesson| lesson.typed.as_str())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let typed = live_typed(lessons, now_ms);
     lessons.clear();
     if typed.is_empty() {
         return quiet_lesson();
     }
     decide_lesson(&typed, sent, now_ms)
+}
+
+fn live_typed(lessons: &[PendingLesson], now_ms: u64) -> String {
+    lessons
+        .iter()
+        .filter(|lesson| now_ms <= lesson.deadline_ms)
+        .map(|lesson| lesson.typed.as_str())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Copy one streamed i16 chunk. The socket still receives the same bytes.
+pub(crate) fn snapshot_pcm(chunk: &[u8], utterance: &mut Vec<u8>) {
+    utterance.extend_from_slice(chunk);
+}
+
+/// Park a finished utterance until the next lesson is opened.
+pub(crate) fn offer_flushed_audio(pcm: Vec<u8>) {
+    let mut queue = FLUSHED_AUDIO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    const CAP: usize = 8;
+    while queue.len() >= CAP {
+        queue.pop_front();
+    }
+    queue.push_back(pcm);
+}
+
+fn take_flushed_audio() -> Vec<u8> {
+    FLUSHED_AUDIO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pop_front()
+        .unwrap_or_default()
+}
+
+/// Voice Notes and a failed type never open a lesson. Drop the newest unclaimed buffer.
+pub(crate) fn discard_flushed_audio() {
+    let _ = FLUSHED_AUDIO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pop_back();
+}
+
+pub(crate) fn register_status_ui(sender: mpsc::Sender<UiAction>) {
+    *STATUS_UI
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
 }
 
 /// Spawned from `spawn_virtual_keyboard` after `type_text` returns. Not awaited.
@@ -243,6 +304,7 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: String) {
         session_dir,
         offset,
         deadline_ms: now.saturating_add(LESSON_WINDOW_MS),
+        pcm: take_flushed_audio(),
     });
 }
 
@@ -302,15 +364,34 @@ async fn poll_lessons(lessons: &mut Vec<PendingLesson>) {
         if closing.is_empty() {
             continue;
         }
-        let decision = close_pending(&mut closing, &sent, now);
-        let path = crate::learning::learning_file_path();
-        let wrote =
-            tokio::task::spawn_blocking(move || write_lesson_at(&path, &decision, now)).await;
-        match wrote {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("could not merge dictation lesson: {error}"),
-            Err(error) => eprintln!("lesson write task failed: {error}"),
+        finish_lesson(&mut closing, &sent, now).await;
+    }
+}
+
+async fn finish_lesson(lessons: &mut Vec<PendingLesson>, sent: &str, now: u64) {
+    let typed = live_typed(lessons, now);
+    let pcm = concat_pcm(lessons);
+    let mut decision = close_pending(lessons, sent, now);
+    if !typed.is_empty() {
+        // The aligner's flag, before `apply_judge` can add pairs.
+        let heavy = !decision.keep_audio;
+        let judge = judge_lesson(&typed, sent).await;
+        apply_judge(&mut decision, judge, heavy);
+        if let Some(message) = decision.grammar.first() {
+            publish_grammar(message).await;
         }
+    }
+    let path = crate::learning::learning_file_path();
+    let keep_audio = decision.keep_audio;
+    let pairs = clip_pairs(&decision);
+    let wrote = tokio::task::spawn_blocking(move || write_lesson_at(&path, &decision, now)).await;
+    match wrote {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("could not merge dictation lesson: {error}"),
+        Err(error) => eprintln!("lesson write task failed: {error}"),
+    }
+    if keep_audio {
+        save_clip(&typed, sent, &pairs, &pcm);
     }
 }
 
@@ -404,7 +485,8 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
             continue;
         }
         touched.push(original.clone());
-        let identity = format!("spelling|{original}|{preferred}|global||");
+        let correction_type = correction_type_name(&pattern.kind);
+        let identity = format!("{correction_type}|{original}|{preferred}|global||");
         let Some(corrections) = root
             .get_mut("corrections")
             .and_then(|value| value.as_array_mut())
@@ -430,7 +512,7 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
                 "original": original,
                 "preferred": preferred,
                 "surface": surface,
-                "type": "spelling",
+                "type": correction_type,
                 "source": "manual-override",
                 "scope": "global",
                 "timestamp": now_ms,
@@ -673,6 +755,203 @@ fn lock_is_stale(path: &Path) -> bool {
         .is_some_and(|age| age > Duration::from_secs(10))
 }
 
+fn concat_pcm(lessons: &[PendingLesson]) -> Vec<u8> {
+    let mut pcm = Vec::new();
+    for lesson in lessons {
+        pcm.extend_from_slice(&lesson.pcm);
+    }
+    pcm
+}
+
+fn clip_pairs(decision: &LessonDecision) -> Vec<Value> {
+    decision
+        .patterns
+        .iter()
+        .map(|pattern| {
+            serde_json::json!({
+                "original": pattern.key,
+                "preferred": pattern.surface,
+                "type": correction_type_name(&pattern.kind),
+            })
+        })
+        .collect()
+}
+
+/// 16 kHz, mono, 16-bit PCM.
+pub(crate) fn write_wav(path: &Path, pcm_s16le: &[u8]) -> std::io::Result<()> {
+    let data_len = u32::try_from(pcm_s16le.len())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let mut bytes = Vec::with_capacity(44 + pcm_s16le.len());
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&16_000u32.to_le_bytes());
+    bytes.extend_from_slice(&32_000u32.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.extend_from_slice(pcm_s16le);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(&bytes)?;
+    Ok(())
+}
+
+pub(crate) fn prune_hearing_dir(dir: &Path, max_clips: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        files.push((modified, name, entry.path()));
+    }
+    if files.len() <= max_clips {
+        return;
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    let drop_count = files.len() - max_clips;
+    for (_, _, path) in files.into_iter().take(drop_count) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn hearing_dir() -> PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                .join(".local/state")
+        });
+    base.join("whisper-overlay").join("hearing")
+}
+
+fn save_clip(typed: &str, sent: &str, pairs: &[Value], pcm: &[u8]) {
+    if pcm.is_empty() {
+        return;
+    }
+    let dir = hearing_dir();
+    if let Err(error) = fs::create_dir_all(&dir) {
+        eprintln!("could not create hearing dir: {error}");
+        return;
+    }
+    let stem = format!(
+        "{}-{}-{}",
+        wall_ms(),
+        std::process::id(),
+        CLIP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let wav_path = dir.join(format!("{stem}.wav"));
+    let json_path = dir.join(format!("{stem}.json"));
+    if let Err(error) = write_wav(&wav_path, pcm) {
+        eprintln!("could not write hearing clip: {error}");
+        return;
+    }
+    let sidecar = serde_json::json!({
+        "typed": typed,
+        "sent": sent,
+        "pairs": pairs,
+    });
+    match serde_json::to_string_pretty(&sidecar) {
+        Ok(text) => {
+            if let Err(error) = fs::write(&json_path, format!("{text}\n")) {
+                eprintln!("could not write hearing sidecar: {error}");
+            }
+        }
+        Err(error) => eprintln!("could not encode hearing sidecar: {error}"),
+    }
+    prune_hearing_dir(&dir, HEARING_CLIP_CAP);
+}
+
+async fn publish_grammar(message: &str) {
+    let sender = STATUS_UI
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(sender) = sender else {
+        return;
+    };
+    if sender
+        .send(UiAction::StatusMessage(message.to_string()))
+        .await
+        .is_err()
+    {
+        eprintln!("grammar finding was not shown; overlay UI is gone");
+    }
+}
+
+pub(crate) async fn judge_lesson(typed: &str, sent: &str) -> crate::learning::JudgeReply {
+    let user = format!("<dictated>\n{typed}\n</dictated>\n<sent>\n{sent}\n</sent>");
+    let body = tokio::time::timeout(Duration::from_secs(8), request_judge(&user)).await;
+    match body {
+        Ok(Some(content)) => parse_judge(judge_json(&content)),
+        _ => {
+            eprintln!("dictation judge failed; keeping the aligner result");
+            parse_judge("")
+        }
+    }
+}
+
+fn judge_json(content: &str) -> &str {
+    let trimmed = content.trim();
+    match (trimmed.find('{'), trimmed.rfind('}')) {
+        (Some(start), Some(end)) if end >= start => &trimmed[start..=end],
+        _ => trimmed,
+    }
+}
+
+async fn request_judge(user: &str) -> Option<String> {
+    let payload = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": JUDGE_SYSTEM},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0,
+        "max_tokens": 512,
+    });
+    let body = payload.to_string();
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let mut stream = TcpStream::connect("127.0.0.1:8080").await.ok()?;
+    stream.write_all(req.as_bytes()).await.ok()?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.ok()?;
+    let resp_str = String::from_utf8_lossy(&response);
+    let body_start = resp_str.find("\r\n\r\n").map(|index| index + 4)?;
+    let json: Value = serde_json::from_str(&resp_str[body_start..]).ok()?;
+    json["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,12 +964,14 @@ mod tests {
                 session_dir: PathBuf::new(),
                 offset: 0,
                 deadline_ms: 10,
+                pcm: Vec::new(),
             },
             PendingLesson {
                 typed: "hello".into(),
                 session_dir: PathBuf::new(),
                 offset: 0,
                 deadline_ms: 10,
+                pcm: Vec::new(),
             },
         ];
         let d = close_pending(&mut lessons, "Grok hello", 1);
@@ -720,6 +1001,7 @@ mod tests {
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 5,
+            pcm: Vec::new(),
         }];
         let d = close_pending(&mut lessons, "Grok", 6);
         assert!(lessons.is_empty());
@@ -779,6 +1061,7 @@ mod tests {
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
+            pcm: Vec::new(),
         }];
         let decision = close_pending(&mut lessons, "Grok xy", 0);
         assert!(decision
@@ -842,6 +1125,7 @@ mod tests {
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
+            pcm: Vec::new(),
         }];
         let decision = close_pending(&mut lessons, "Grok", 0);
         merge_decision_into(&mut current, &decision, 5);
@@ -886,6 +1170,7 @@ mod tests {
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
+            pcm: Vec::new(),
         }];
         let decision = close_pending(&mut lessons, "Grok", 0);
         merge_decision_into(&mut current, &decision, 5000);
@@ -903,5 +1188,97 @@ mod tests {
         let file = OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
             .unwrap();
+    }
+
+    #[test]
+    fn wav_header_is_16khz_mono() {
+        let dir = std::env::temp_dir().join("hearing-test-wav");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.wav");
+        write_wav(&path, &[1, 0, 2, 0]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[22..24], &1u16.to_le_bytes());
+        assert_eq!(&bytes[24..28], &16_000u32.to_le_bytes());
+        assert_eq!(&bytes[34..36], &16u16.to_le_bytes());
+        assert_eq!(&bytes[44..], &[1, 0, 2, 0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_hearing_dir_drops_the_oldest_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "hearing-test-prune-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..201 {
+            let path = dir.join(format!("clip-{index:04}.wav"));
+            std::fs::write(&path, b"x").unwrap();
+            set_mtime(&path, 1_000 + index);
+        }
+        prune_hearing_dir(&dir, 200);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 200);
+        assert!(!names.iter().any(|name| name == "clip-0000.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capitalization_pair_keeps_its_type_on_disk() {
+        let mut lessons = vec![PendingLesson {
+            typed: "Grock ship it".into(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+        }];
+        let mut decision = close_pending(&mut lessons, "Grok please write the release notes", 0);
+        let heavy = !decision.keep_audio;
+        assert!(heavy);
+        let reply = parse_judge(
+            r#"{"pairs":[{"original":"mcdonald","preferred":"McDonald","type":"capitalization"},{"original":"was","preferred":"were","type":"grammar"}],"grammar":[{"message":"they <was> &"}]}"#,
+        );
+        apply_judge(&mut decision, reply, heavy);
+        assert_eq!(decision.grammar, vec!["they <was> &".to_string()]);
+        assert!(decision.patterns.iter().any(|pattern| {
+            pattern.key == "mcdonald"
+                && pattern.surface == "McDonald"
+                && pattern.kind == "capitalization"
+        }));
+        assert!(decision.patterns.iter().any(|pattern| pattern.key == "was"
+            && pattern.surface == "were"
+            && pattern.kind == "grammar"));
+        let mut current = serde_json::json!({});
+        assert!(merge_decision_into(&mut current, &decision, 5));
+        let corrections = current["corrections"].as_array().unwrap();
+        let stored = corrections
+            .iter()
+            .find(|correction| correction["original"] == "mcdonald")
+            .unwrap();
+        assert_eq!(stored["type"], "capitalization");
+        assert_eq!(stored["preferred"], "mcdonald");
+        assert_eq!(stored["surface"], "McDonald");
+        let grammar = corrections
+            .iter()
+            .find(|correction| correction["original"] == "was")
+            .unwrap();
+        assert_eq!(grammar["type"], "grammar");
+        assert_eq!(grammar["preferred"], "were");
+    }
+
+    #[test]
+    fn judge_system_text_is_the_bonsai_prompt() {
+        assert_eq!(
+            JUDGE_SYSTEM,
+            r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line."#
+        );
     }
 }

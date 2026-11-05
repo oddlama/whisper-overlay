@@ -679,10 +679,12 @@ fn type_then_learn(
     lesson_tx: &mut Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
     if !type_text(payload) {
+        crate::lesson::discard_flushed_audio();
         return;
     }
     if submit {
         press_enter();
+        crate::lesson::discard_flushed_audio();
         return;
     }
     if !crate::lesson::should_open_lesson(submit) {
@@ -813,6 +815,7 @@ mod tests {
         let patterns = vec![Pattern {
             key: "grock".into(),
             surface: "Grok".into(),
+            kind: "spelling".into(),
         }];
         assert_eq!(prepare_payload("Grock", &patterns, false), "Grok ");
         assert_eq!(prepare_payload("Grock", &patterns, true), "Grok");

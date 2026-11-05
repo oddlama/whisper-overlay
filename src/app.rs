@@ -39,7 +39,6 @@ pub enum UiAction {
     /// close the overlay of the one the user just started.
     HideWindow(Option<u64>),
     ShowWindow,
-    #[allow(dead_code)]
     StatusMessage(String),
     /// Refined text is staged and waiting for the next hotkey press to paste it.
     Refined(u64, String),
@@ -230,6 +229,8 @@ async fn handle_connection(
             // Start audio thread
             *audio_active.lock().expect("Could not lock audio stop") = true;
 
+            let mut utterance = Vec::<u8>::new();
+            let mut capture_audio = true;
             let mut shutdown_timer: Option<JoinHandle<()>> = None;
             let mut read_message_frame = LengthDelimitedCodec::builder()
                 .length_field_offset(0) // default value
@@ -293,6 +294,9 @@ async fn handle_connection(
                     _ = audio_rx.changed() => {
                         audio_rx.mark_unchanged(); // Mark state seen
                         let data = std::mem::take(&mut *bytes.lock().expect("Could not lock mutex to read audio data"));
+                        if capture_audio {
+                            crate::lesson::snapshot_pcm(&data, &mut utterance);
+                        }
 
                         if let Err(e) = send_audio_data(&mut socket_write, &data).await {
                             eprintln!("could not write audio data to socket: {}", e);
@@ -309,6 +313,15 @@ async fn handle_connection(
                             println!("Done, notifying server to finish...");
                             // Pause audio thread
                             *audio_active.lock().expect("Could not lock audio stop") = false;
+                            if capture_audio {
+                                let pending = bytes
+                                    .lock()
+                                    .expect("Could not lock mutex to copy audio data");
+                                crate::lesson::snapshot_pcm(&pending, &mut utterance);
+                                drop(pending);
+                                capture_audio = false;
+                                crate::lesson::offer_flushed_audio(std::mem::take(&mut utterance));
+                            }
 
                             // Don't disconnect immediately, instead instruct the server to flush
                             if let Err(e) = send_message(&mut socket_write, json!({"action": "flush"})).await {
@@ -336,6 +349,7 @@ async fn handle_connection(
                             }
                             // Restart audio thread
                             *audio_active.lock().expect("Could not lock audio stop") = true;
+                            capture_audio = true;
                             println!("Staying connected due to user request...");
                         }
                     }
@@ -522,6 +536,7 @@ fn build_ui(app: &Application, opts: Command) {
     window.present();
 
     let (ui_sender, mut ui_receiver) = mpsc::channel(64);
+    crate::lesson::register_status_ui(ui_sender.clone());
     let (connection_sender, connection_receiver) = watch::channel(ConnectionState::Disconnected);
     let (hotkey_sender, hotkey_receiver) = mpsc::channel(64);
     let (virtual_keyboard_sender, virtual_keyboard_receiver) = mpsc::channel(64);
@@ -736,6 +751,8 @@ fn build_ui(app: &Application, opts: Command) {
                     live_text.set_visible(false);
                 }
                 UiAction::StatusMessage(msg) => {
+                    let msg = glib::markup_escape_text(&msg);
+                    window.set_visible(true);
                     live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
                     live_text.set_visible(true);
                     status_label.set_markup("");

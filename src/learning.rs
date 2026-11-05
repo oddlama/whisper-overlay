@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -456,6 +455,8 @@ pub(crate) struct LessonDecision {
     pub(crate) quarantined: Vec<String>,
     pub(crate) grammar: Vec<String>,
     pub(crate) keep_audio: bool,
+    /// Clock from `decide_lesson`. `apply_judge` reuses it so both calls share one burst window.
+    now_ms: u64,
 }
 
 pub(crate) struct JudgePair {
@@ -524,6 +525,7 @@ pub(crate) fn decide_lesson(typed: &str, sent: &str, now_ms: u64) -> LessonDecis
         quarantined: Vec::new(),
         grammar: Vec::new(),
         keep_audio: true,
+        now_ms,
     };
     let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
     let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
@@ -596,7 +598,7 @@ pub(crate) fn apply_judge(decision: &mut LessonDecision, judge: JudgeReply, heav
     for word in &decision.custom_words {
         known.insert(word.to_lowercase());
     }
-    let now_ms = wall_now_ms();
+    let now_ms = decision.now_ms;
     for pair in judge.pairs {
         let _ = take_pair(
             decision,
@@ -623,7 +625,7 @@ fn take_pair(
             push_pattern(
                 decision,
                 pattern_key(original.trim()),
-                preferred.to_string(),
+                pattern_surface(preferred),
             );
             add_custom_words(decision, known, preferred);
             true
@@ -636,7 +638,28 @@ fn take_pair(
     }
 }
 
+enum CorrectionKind {
+    Spelling,
+    Grammar,
+    Capitalization,
+}
+
+fn correction_kind(kind: &str) -> Option<CorrectionKind> {
+    if kind.eq_ignore_ascii_case("spelling") {
+        Some(CorrectionKind::Spelling)
+    } else if kind.eq_ignore_ascii_case("grammar") {
+        Some(CorrectionKind::Grammar)
+    } else if kind.eq_ignore_ascii_case("capitalization") {
+        Some(CorrectionKind::Capitalization)
+    } else {
+        None
+    }
+}
+
 fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairFate {
+    let Some(kind) = correction_kind(kind) else {
+        return PairFate::Drop;
+    };
     let original = original.trim();
     let preferred = preferred.trim();
     if preferred.is_empty() {
@@ -648,7 +671,10 @@ fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairF
     if let Some(reason) = punctuation_reason(preferred) {
         return PairFate::Quarantine(reason);
     }
-    if !is_spelling_kind(kind) {
+    if !matches!(kind, CorrectionKind::Spelling) {
+        if let Some(reason) = capitalization_reason(preferred) {
+            return PairFate::Quarantine(reason);
+        }
         return PairFate::Accept;
     }
     let left = normalize_token(original);
@@ -673,8 +699,16 @@ fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairF
     PairFate::Accept
 }
 
-fn is_spelling_kind(kind: &str) -> bool {
-    kind.is_empty() || kind.eq_ignore_ascii_case("spelling")
+fn capitalization_reason(preferred: &str) -> Option<&'static str> {
+    let standalone_i = |token: &str| {
+        let core = letter_core(token).unwrap_or(token);
+        core.eq_ignore_ascii_case("i") && core != "I"
+    };
+    if preferred.split_whitespace().any(standalone_i) {
+        Some("\"I\" must always be capitalized")
+    } else {
+        None
+    }
 }
 
 fn punctuation_reason(preferred: &str) -> Option<&'static str> {
@@ -732,10 +766,10 @@ fn has_excessive_spaces(text: &str) -> bool {
 
 fn add_custom_words(decision: &mut LessonDecision, known: &mut BTreeSet<String>, preferred: &str) {
     for token in preferred.split_whitespace() {
-        if !letters_only(token) {
+        let Some(core) = letter_core(token) else {
             continue;
-        }
-        let lower = token.to_lowercase();
+        };
+        let lower = core.to_lowercase();
         if known.contains(&lower) {
             continue;
         }
@@ -766,8 +800,8 @@ fn insert_known(known: &mut BTreeSet<String>, text: &str) {
         known.insert(lower);
     }
     for token in text.split_whitespace() {
-        if letters_only(token) {
-            known.insert(token.to_lowercase());
+        if let Some(core) = letter_core(token) {
+            known.insert(core.to_lowercase());
         }
     }
 }
@@ -793,12 +827,35 @@ fn pattern_key(token: &str) -> String {
     }
 }
 
+/// Preferred casing of the alphanumeric core. Surrounding punctuation stays off
+/// the surface so the next replace does not copy it (`Grok,` must not become `Grok,,`).
+fn pattern_surface(token: &str) -> String {
+    match alphanumeric_core(token) {
+        Some((_, core, _)) => core.to_string(),
+        None => token.to_string(),
+    }
+}
+
+fn letter_core(token: &str) -> Option<&str> {
+    let (_, core, _) = alphanumeric_core(token)?;
+    if letters_only(core) {
+        Some(core)
+    } else {
+        None
+    }
+}
+
 fn note_spelling_attempt(now_ms: u64, original: &str, preferred: &str) -> (bool, bool) {
+    // `now_ms == 0` is the test clock. Those attempts never enter the shared
+    // window, so they cannot chain or burst into a later call.
+    if now_ms == 0 {
+        return (false, false);
+    }
     let mut recent = RECENT_SPELLING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let earliest = now_ms.saturating_sub(BURST_WINDOW_MS);
-    recent.retain(|attempt| attempt.at_ms >= earliest);
+    recent.retain(|attempt| attempt.at_ms != 0 && attempt.at_ms >= earliest);
     let chain = recent
         .iter()
         .any(|attempt| attempt.original == preferred || attempt.preferred == original);
@@ -809,13 +866,6 @@ fn note_spelling_attempt(now_ms: u64, original: &str, preferred: &str) -> (bool,
         preferred: preferred.to_string(),
     });
     (chain, burst)
-}
-
-fn wall_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn normalize_token(token: &str) -> String {
@@ -1021,8 +1071,19 @@ mod tests {
         assert_eq!(glossary_suffix(&patterns), "Grok");
     }
 
+    fn point_at_empty_learning_file() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let path = std::env::temp_dir().join("whisper-overlay-empty-learning.json");
+            std::fs::write(&path, "{}\n").expect("empty learning file");
+            std::env::set_var("STRATACORRECT_LEARNING_FILE", &path);
+        });
+    }
+
     #[test]
     fn grock_to_grok_keeps_audio_and_surface() {
+        point_at_empty_learning_file();
         let d = decide_lesson("Grock", "Grok", 0);
         assert_eq!(d.patterns[0].surface, "Grok");
         assert_eq!(d.custom_words, vec!["grok".to_string()]);
@@ -1031,6 +1092,7 @@ mod tests {
 
     #[test]
     fn rewrite_keeps_the_close_pair_and_drops_audio() {
+        point_at_empty_learning_file();
         let d = decide_lesson("Grock ship it", "Grok please write the release notes", 0);
         assert_eq!(d.patterns[0].surface, "Grok");
         assert!(!d.keep_audio);
@@ -1038,6 +1100,7 @@ mod tests {
 
     #[test]
     fn garbage_judge_does_not_erase_the_aligner() {
+        point_at_empty_learning_file();
         let mut d = decide_lesson("Grock", "Grok", 0);
         apply_judge(&mut d, parse_judge("not json"), false);
         assert_eq!(d.patterns[0].surface, "Grok");
@@ -1046,6 +1109,7 @@ mod tests {
 
     #[test]
     fn small_edit_ignores_judge_pairs_and_keeps_grammar() {
+        point_at_empty_learning_file();
         let mut d = decide_lesson("Grock", "Grok", 0);
         let reply = parse_judge(
             r#"{"pairs":[{"original":"hello","preferred":"should of","type":"spelling"}],"grammar":[{"message":"they was"}]}"#,
@@ -1054,5 +1118,47 @@ mod tests {
         assert_eq!(d.patterns.len(), 1);
         assert_eq!(d.patterns[0].surface, "Grok");
         assert_eq!(d.grammar, vec!["they was".to_string()]);
+    }
+
+    #[test]
+    fn punctuated_swap_keeps_the_letter_surface() {
+        point_at_empty_learning_file();
+        let d = decide_lesson("Grock,", "Grok,", 0);
+        assert_eq!(d.patterns[0].key, "grock");
+        assert_eq!(d.patterns[0].surface, "Grok");
+        assert_eq!(d.custom_words, vec!["grok".to_string()]);
+        assert_eq!(apply_patterns("grock, grock", &d.patterns), "Grok, Grok");
+    }
+
+    #[test]
+    fn zero_clock_does_not_poison_a_later_lesson() {
+        point_at_empty_learning_file();
+        for _ in 0..12 {
+            let blocked = decide_lesson("ship", "please", 0);
+            assert!(blocked.patterns.is_empty());
+        }
+        let d = decide_lesson("abcdef", "abxyef", 0);
+        assert_eq!(d.patterns[0].surface, "abxyef");
+        assert!(d.keep_audio);
+    }
+
+    #[test]
+    fn judge_rejects_unknown_types_and_lowercase_i() {
+        point_at_empty_learning_file();
+        let mut d = decide_lesson("Grock", "Grok", 0);
+        let reply = parse_judge(
+            r#"{"pairs":[{"original":"hello","preferred":"world","type":"note"},{"original":"i","preferred":"i","type":"capitalization"},{"original":"mcdonald","preferred":"McDonald","type":"capitalization"}],"grammar":[]}"#,
+        );
+        apply_judge(&mut d, reply, true);
+        assert!(d.patterns.iter().all(|pattern| pattern.key != "hello"));
+        assert!(d.patterns.iter().all(|pattern| pattern.surface != "i"));
+        assert!(d
+            .patterns
+            .iter()
+            .any(|pattern| pattern.key == "mcdonald" && pattern.surface == "McDonald"));
+        assert!(d
+            .quarantined
+            .iter()
+            .any(|reason| reason == "\"I\" must always be capitalized"));
     }
 }

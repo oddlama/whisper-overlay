@@ -184,6 +184,8 @@ fn glossary_path() -> PathBuf {
     config.join("whisper-overlay").join("glossary.txt")
 }
 
+const GLOSSARY_INTRO: &str = "The speaker often says these terms; restore their exact spelling when something sounds like one of them: ";
+
 fn with_glossary(rules: &str) -> String {
     let terms: Vec<String> = fs::read_to_string(glossary_path())
         .unwrap_or_default()
@@ -192,14 +194,36 @@ fn with_glossary(rules: &str) -> String {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
 
-    if terms.is_empty() {
+    let base = if terms.is_empty() {
+        rules.to_string()
+    } else {
+        format!("{rules}\n{GLOSSARY_INTRO}{}", terms.join(", "))
+    };
+    let patterns = crate::learning::load_global_patterns(&crate::learning::learning_file_path());
+    append_learned_terms(&base, &patterns)
+}
+
+/// Learned surfaces follow the hand list. `glossary.txt` is not rewritten.
+pub(crate) fn append_learned_terms(rules: &str, patterns: &[crate::learning::Pattern]) -> String {
+    let suffix = crate::learning::glossary_suffix(patterns);
+    if suffix.is_empty() {
         return rules.to_string();
     }
-    format!(
-        "{rules}\nThe speaker often says these terms; restore their exact spelling when \
-something sounds like one of them: {}",
-        terms.join(", ")
-    )
+    if let Some(pos) = rules.find(GLOSSARY_INTRO) {
+        let split = pos + GLOSSARY_INTRO.len();
+        let mut terms: Vec<&str> = rules[split..]
+            .split(", ")
+            .filter(|term| !term.is_empty())
+            .collect();
+        for surface in suffix.split(", ") {
+            if !terms.contains(&surface) {
+                terms.push(surface);
+            }
+        }
+        format!("{}{}", &rules[..split], terms.join(", "))
+    } else {
+        format!("{rules}\n{GLOSSARY_INTRO}{suffix}")
+    }
 }
 
 struct RefineJob {
@@ -339,6 +363,10 @@ pub fn spawn_virtual_keyboard(
             }
 
             let refined_text = refine_text_with_llm(text).await;
+            let learned =
+                crate::learning::load_learning_file(&crate::learning::learning_file_path());
+            // Contextual surface, else the global pattern. One replacement.
+            let refined_text = crate::learning::apply_token_surfaces(&refined_text, &learned);
 
             // Show the refined text while it is being typed, so the user can see
             // what the LLM did without an extra keypress standing between
@@ -359,7 +387,8 @@ pub fn spawn_virtual_keyboard(
             // sends the line. Enter is queued immediately after the characters
             // so it cannot land in a different window if focus is handed back.
             let submit = wants_agent_submit(aim, target);
-            let payload = dictation_payload(&refined_text, submit);
+            // Tokens were already replaced. Empty patterns skip a second apply.
+            let payload = prepare_payload(&refined_text, &[], submit);
 
             match aim {
                 Aim::Untargeted | Aim::Landed if payload.is_empty() => {}
@@ -499,6 +528,12 @@ fn wants_agent_submit(aim: Aim, target: Option<u64>) -> bool {
         app_id.as_deref().unwrap_or("-")
     );
     submit
+}
+
+/// `apply_patterns`, then the same trim and trailing-space rules as
+/// `dictation_payload`.
+fn prepare_payload(refined: &str, patterns: &[crate::learning::Pattern], submit: bool) -> String {
+    dictation_payload(&crate::learning::apply_patterns(refined, patterns), submit)
 }
 
 /// One line of dictation. Newlines become spaces so a refined transcript cannot
@@ -683,7 +718,10 @@ fn press_enter() {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_gets_submit, dictation_payload, dictated_answer};
+    use super::{app_gets_submit, dictated_answer, dictation_payload, prepare_payload};
+    use crate::learning::{
+        sample_file_quarantine_grock_global_and_contextual_grok, surface_for_token, Pattern,
+    };
 
     #[test]
     fn questions_stay_dictation() {
@@ -748,6 +786,29 @@ mod tests {
         assert_eq!(
             dictation_payload("line one\nline two", false),
             "line one line two "
+        );
+    }
+
+    #[test]
+    fn one_word_grock_is_typed_with_trailing_space() {
+        let patterns = vec![Pattern {
+            key: "grock".into(),
+            surface: "Grok".into(),
+        }];
+        assert_eq!(prepare_payload("Grock", &patterns, false), "Grok ");
+        assert_eq!(prepare_payload("Grock", &patterns, true), "Grok");
+    }
+
+    #[test]
+    fn quarantined_and_contextual_terms() {
+        let file = sample_file_quarantine_grock_global_and_contextual_grok();
+        assert_eq!(
+            surface_for_token("grock", Some("hey"), Some("there"), &file),
+            None
+        );
+        assert_eq!(
+            surface_for_token("teh", Some("in"), Some("terminal"), &file).as_deref(),
+            Some("the")
         );
     }
 }

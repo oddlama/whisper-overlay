@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -159,6 +161,7 @@ pub(crate) struct LearningFile {
     pub(crate) corrections: Vec<Correction>,
     pub(crate) patterns: BTreeMap<String, String>,
     pub(crate) quarantine: Vec<QuarantineEntry>,
+    pub(crate) custom_words: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -433,6 +436,503 @@ fn side_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
         .is_some_and(|side| side.eq_ignore_ascii_case(expected))
 }
 
+const MIN_TOKEN_LEN: usize = 3;
+const MIN_SIMILARITY: f64 = 0.5;
+const CHAIN_SIMILARITY: f64 = 0.72;
+const BURST_WINDOW_MS: u64 = 1500;
+const BURST_MAX_EVENTS: usize = 12;
+
+struct SpellingAttempt {
+    at_ms: u64,
+    original: String,
+    preferred: String,
+}
+
+static RECENT_SPELLING: Mutex<Vec<SpellingAttempt>> = Mutex::new(Vec::new());
+
+pub(crate) struct LessonDecision {
+    pub(crate) patterns: Vec<Pattern>,
+    pub(crate) custom_words: Vec<String>,
+    pub(crate) quarantined: Vec<String>,
+    pub(crate) grammar: Vec<String>,
+    pub(crate) keep_audio: bool,
+}
+
+pub(crate) struct JudgePair {
+    pub(crate) original: String,
+    pub(crate) preferred: String,
+    pub(crate) kind: String,
+}
+
+pub(crate) struct JudgeReply {
+    pub(crate) pairs: Vec<JudgePair>,
+    pub(crate) grammar: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct JudgeBody {
+    #[serde(default)]
+    pairs: Vec<JudgePairBody>,
+    #[serde(default)]
+    grammar: Vec<JudgeGrammarBody>,
+}
+
+#[derive(Deserialize)]
+struct JudgePairBody {
+    #[serde(default)]
+    original: String,
+    #[serde(default)]
+    preferred: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct JudgeGrammarBody {
+    #[serde(default)]
+    message: String,
+}
+
+enum PairFate {
+    Accept,
+    Drop,
+    Quarantine(&'static str),
+}
+
+enum AlignOp<'a> {
+    Same,
+    Sub(&'a str, &'a str),
+    Del,
+    Ins,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Sub,
+    Del,
+    Ins,
+}
+
+/// Token alignment plus the spelling guard. `keep_audio` stays set only when
+/// every change is an accepted spelling pair.
+pub(crate) fn decide_lesson(typed: &str, sent: &str, now_ms: u64) -> LessonDecision {
+    let file = load_learning_file(&learning_file_path());
+    let mut known = loaded_words(&file);
+    let mut decision = LessonDecision {
+        patterns: Vec::new(),
+        custom_words: Vec::new(),
+        quarantined: Vec::new(),
+        grammar: Vec::new(),
+        keep_audio: true,
+    };
+    let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
+    let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
+    for op in align_tokens(&typed_tokens, &sent_tokens) {
+        match op {
+            AlignOp::Same => {}
+            AlignOp::Del | AlignOp::Ins => decision.keep_audio = false,
+            AlignOp::Sub(original, preferred) => {
+                if !take_pair(
+                    &mut decision,
+                    &mut known,
+                    original,
+                    preferred,
+                    "spelling",
+                    now_ms,
+                ) {
+                    decision.keep_audio = false;
+                }
+            }
+        }
+    }
+    decision
+}
+
+pub(crate) fn parse_judge(body: &str) -> JudgeReply {
+    let Ok(parsed) = serde_json::from_str::<JudgeBody>(body) else {
+        return JudgeReply {
+            pairs: Vec::new(),
+            grammar: Vec::new(),
+        };
+    };
+    JudgeReply {
+        pairs: parsed
+            .pairs
+            .into_iter()
+            .map(|pair| JudgePair {
+                original: pair.original,
+                preferred: pair.preferred,
+                kind: pair.kind,
+            })
+            .collect(),
+        grammar: parsed
+            .grammar
+            .into_iter()
+            .filter_map(|item| {
+                if item.message.trim().is_empty() {
+                    None
+                } else {
+                    Some(item.message)
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Grammar is always kept. Pairs are added only when `heavy` is set, and
+/// each pair still has to pass the aligner guard.
+pub(crate) fn apply_judge(decision: &mut LessonDecision, judge: JudgeReply, heavy: bool) {
+    decision.grammar.extend(
+        judge
+            .grammar
+            .into_iter()
+            .filter(|message| !message.trim().is_empty()),
+    );
+    if !heavy {
+        return;
+    }
+    let file = load_learning_file(&learning_file_path());
+    let mut known = loaded_words(&file);
+    for word in &decision.custom_words {
+        known.insert(word.to_lowercase());
+    }
+    let now_ms = wall_now_ms();
+    for pair in judge.pairs {
+        let _ = take_pair(
+            decision,
+            &mut known,
+            &pair.original,
+            &pair.preferred,
+            &pair.kind,
+            now_ms,
+        );
+    }
+}
+
+fn take_pair(
+    decision: &mut LessonDecision,
+    known: &mut BTreeSet<String>,
+    original: &str,
+    preferred: &str,
+    kind: &str,
+    now_ms: u64,
+) -> bool {
+    match judge_pair(original, preferred, kind, now_ms) {
+        PairFate::Accept => {
+            let preferred = preferred.trim();
+            push_pattern(
+                decision,
+                pattern_key(original.trim()),
+                preferred.to_string(),
+            );
+            add_custom_words(decision, known, preferred);
+            true
+        }
+        PairFate::Drop => true,
+        PairFate::Quarantine(reason) => {
+            decision.quarantined.push(reason.to_string());
+            false
+        }
+    }
+}
+
+fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairFate {
+    let original = original.trim();
+    let preferred = preferred.trim();
+    if preferred.is_empty() {
+        return PairFate::Quarantine("Correction cannot be empty");
+    }
+    if normalize_token(original).is_empty() {
+        return PairFate::Quarantine("empty-normalized-token");
+    }
+    if let Some(reason) = punctuation_reason(preferred) {
+        return PairFate::Quarantine(reason);
+    }
+    if !is_spelling_kind(kind) {
+        return PairFate::Accept;
+    }
+    let left = normalize_token(original);
+    let right = normalize_token(preferred);
+    if left == right {
+        return PairFate::Drop;
+    }
+    if left.chars().count() < MIN_TOKEN_LEN || right.chars().count() < MIN_TOKEN_LEN {
+        return PairFate::Quarantine("short-token-spelling-pair");
+    }
+    let score = similarity(&left, &right);
+    let (chain, burst) = note_spelling_attempt(now_ms, &left, &right);
+    if score < MIN_SIMILARITY {
+        return PairFate::Quarantine("low-similarity-token-shift");
+    }
+    if chain && score < CHAIN_SIMILARITY {
+        return PairFate::Quarantine("sequential-token-shift");
+    }
+    if burst && score < CHAIN_SIMILARITY {
+        return PairFate::Quarantine("burst-learning-window");
+    }
+    PairFate::Accept
+}
+
+fn is_spelling_kind(kind: &str) -> bool {
+    kind.is_empty() || kind.eq_ignore_ascii_case("spelling")
+}
+
+fn punctuation_reason(preferred: &str) -> Option<&'static str> {
+    if has_modal_of(preferred) {
+        return Some("Use \"have\" not \"of\" after modal verbs");
+    }
+    if missing_space_after_comma(preferred) {
+        return Some("Missing space after comma");
+    }
+    if period_glued_to_capital(preferred) {
+        return Some("Missing space after period before new sentence");
+    }
+    if has_excessive_spaces(preferred) {
+        return Some("Correction contains excessive spaces");
+    }
+    None
+}
+
+fn has_modal_of(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        matches!(pair[0], "should" | "could" | "would" | "might" | "must") && pair[1] == "of"
+    })
+}
+
+fn missing_space_after_comma(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .windows(2)
+        .any(|pair| pair[0] == ',' && !pair[1].is_whitespace() && !pair[1].is_ascii_digit())
+}
+
+fn period_glued_to_capital(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .windows(2)
+        .any(|pair| pair[0] == '.' && pair[1].is_uppercase())
+}
+
+fn has_excessive_spaces(text: &str) -> bool {
+    let mut run = 0usize;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            run += 1;
+            if run >= 3 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn add_custom_words(decision: &mut LessonDecision, known: &mut BTreeSet<String>, preferred: &str) {
+    for token in preferred.split_whitespace() {
+        if !letters_only(token) {
+            continue;
+        }
+        let lower = token.to_lowercase();
+        if known.contains(&lower) {
+            continue;
+        }
+        known.insert(lower.clone());
+        decision.custom_words.push(lower);
+    }
+}
+
+fn letters_only(token: &str) -> bool {
+    let token = token.trim();
+    !token.is_empty() && token.chars().all(|c| c.is_alphabetic())
+}
+
+fn loaded_words(file: &LearningFile) -> BTreeSet<String> {
+    let mut known = BTreeSet::new();
+    for word in &file.custom_words {
+        insert_known(&mut known, word);
+    }
+    for pattern in global_patterns(file) {
+        insert_known(&mut known, &pattern.surface);
+    }
+    known
+}
+
+fn insert_known(known: &mut BTreeSet<String>, text: &str) {
+    let lower = text.trim().to_lowercase();
+    if !lower.is_empty() {
+        known.insert(lower);
+    }
+    for token in text.split_whitespace() {
+        if letters_only(token) {
+            known.insert(token.to_lowercase());
+        }
+    }
+}
+
+fn push_pattern(decision: &mut LessonDecision, key: String, surface: String) {
+    if key.is_empty() || surface.is_empty() {
+        return;
+    }
+    if decision
+        .patterns
+        .iter()
+        .any(|pattern| pattern.key.eq_ignore_ascii_case(&key) && pattern.surface == surface)
+    {
+        return;
+    }
+    decision.patterns.push(Pattern { key, surface });
+}
+
+fn pattern_key(token: &str) -> String {
+    match alphanumeric_core(token) {
+        Some((_, core, _)) => core.to_lowercase(),
+        None => token.to_lowercase(),
+    }
+}
+
+fn note_spelling_attempt(now_ms: u64, original: &str, preferred: &str) -> (bool, bool) {
+    let mut recent = RECENT_SPELLING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let earliest = now_ms.saturating_sub(BURST_WINDOW_MS);
+    recent.retain(|attempt| attempt.at_ms >= earliest);
+    let chain = recent
+        .iter()
+        .any(|attempt| attempt.original == preferred || attempt.preferred == original);
+    let burst = recent.len() + 1 >= BURST_MAX_EVENTS;
+    recent.push(SpellingAttempt {
+        at_ms: now_ms,
+        original: original.to_string(),
+        preferred: preferred.to_string(),
+    });
+    (chain, burst)
+}
+
+fn wall_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn normalize_token(token: &str) -> String {
+    token
+        .trim()
+        .to_lowercase()
+        .replace('’', "'")
+        .replace('`', "'")
+}
+
+fn similarity(left: &str, right: &str) -> f64 {
+    if left == right {
+        return 1.0;
+    }
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let max_len = left.len().max(right.len());
+    if max_len == 0 {
+        return 1.0;
+    }
+    1.0 - (levenshtein(&left, &right) as f64 / max_len as f64)
+}
+
+fn levenshtein(left: &[char], right: &[char]) -> usize {
+    let mut costs: Vec<usize> = (0..=right.len()).collect();
+    for (i, &ca) in left.iter().enumerate() {
+        let mut last = i + 1;
+        let mut prev_diag = i;
+        for (j, &cb) in right.iter().enumerate() {
+            let old = costs[j + 1];
+            let cost = if ca == cb { 0 } else { 1 };
+            costs[j + 1] = (costs[j + 1] + 1).min(last + 1).min(prev_diag + cost);
+            prev_diag = old;
+            last = costs[j + 1];
+        }
+    }
+    costs[right.len()]
+}
+
+fn align_tokens<'a>(typed: &[&'a str], sent: &[&'a str]) -> Vec<AlignOp<'a>> {
+    let typed_norm: Vec<String> = typed.iter().copied().map(normalize_token).collect();
+    let sent_norm: Vec<String> = sent.iter().copied().map(normalize_token).collect();
+    let n = typed.len();
+    let m = sent.len();
+    let mut cost = vec![vec![0.0f64; m + 1]; n + 1];
+    let mut step = vec![vec![Step::Sub; m + 1]; n + 1];
+    for i in 1..=n {
+        cost[i][0] = i as f64;
+        step[i][0] = Step::Del;
+    }
+    for j in 1..=m {
+        cost[0][j] = j as f64;
+        step[0][j] = Step::Ins;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let same = typed_norm[i - 1] == sent_norm[j - 1];
+            let score = if same {
+                1.0
+            } else {
+                similarity(&typed_norm[i - 1], &sent_norm[j - 1])
+            };
+            let sub = cost[i - 1][j - 1] + if same { 0.0 } else { 1.0 - score };
+            let del = cost[i - 1][j] + 1.0;
+            let ins = cost[i][j - 1] + 1.0;
+            let (best, chosen) = choose_step(sub, del, ins, same || score >= MIN_SIMILARITY);
+            cost[i][j] = best;
+            step[i][j] = chosen;
+        }
+    }
+
+    let mut ops = Vec::new();
+    let mut i = n;
+    let mut j = m;
+    while i > 0 || j > 0 {
+        match step[i][j] {
+            Step::Sub => {
+                if typed_norm[i - 1] == sent_norm[j - 1] {
+                    ops.push(AlignOp::Same);
+                } else {
+                    ops.push(AlignOp::Sub(typed[i - 1], sent[j - 1]));
+                }
+                i -= 1;
+                j -= 1;
+            }
+            Step::Del => {
+                ops.push(AlignOp::Del);
+                i -= 1;
+            }
+            Step::Ins => {
+                ops.push(AlignOp::Ins);
+                j -= 1;
+            }
+        }
+    }
+    ops.reverse();
+    ops
+}
+
+fn choose_step(sub: f64, del: f64, ins: f64, prefer_sub: bool) -> (f64, Step) {
+    let sub_rank = if prefer_sub { 0 } else { 2 };
+    let ins_rank = if prefer_sub { 2 } else { 0 };
+    let mut best_cost = sub;
+    let mut best = Step::Sub;
+    let mut best_rank = sub_rank;
+    for (cost, step, rank) in [(del, Step::Del, 1u8), (ins, Step::Ins, ins_rank)] {
+        let cheaper = cost < best_cost - 1e-9;
+        let tie = (cost - best_cost).abs() <= 1e-9;
+        if cheaper || (tie && rank < best_rank) {
+            best_cost = cost;
+            best = step;
+            best_rank = rank;
+        }
+    }
+    (best_cost, best)
+}
+
 fn neighbor_core<'a>(cores: &[Option<&'a str>], index: usize, step: isize) -> Option<&'a str> {
     let mut cursor = index as isize;
     loop {
@@ -500,6 +1000,7 @@ pub(crate) fn sample_file_quarantine_grock_global_and_contextual_grok() -> Learn
             preferred: "grok".into(),
             kind: "spelling".into(),
         }],
+        custom_words: Vec::new(),
     }
 }
 
@@ -518,5 +1019,40 @@ mod tests {
             "Grok said grocking"
         );
         assert_eq!(glossary_suffix(&patterns), "Grok");
+    }
+
+    #[test]
+    fn grock_to_grok_keeps_audio_and_surface() {
+        let d = decide_lesson("Grock", "Grok", 0);
+        assert_eq!(d.patterns[0].surface, "Grok");
+        assert_eq!(d.custom_words, vec!["grok".to_string()]);
+        assert!(d.keep_audio);
+    }
+
+    #[test]
+    fn rewrite_keeps_the_close_pair_and_drops_audio() {
+        let d = decide_lesson("Grock ship it", "Grok please write the release notes", 0);
+        assert_eq!(d.patterns[0].surface, "Grok");
+        assert!(!d.keep_audio);
+    }
+
+    #[test]
+    fn garbage_judge_does_not_erase_the_aligner() {
+        let mut d = decide_lesson("Grock", "Grok", 0);
+        apply_judge(&mut d, parse_judge("not json"), false);
+        assert_eq!(d.patterns[0].surface, "Grok");
+        assert!(parse_judge("not json").grammar.is_empty());
+    }
+
+    #[test]
+    fn small_edit_ignores_judge_pairs_and_keeps_grammar() {
+        let mut d = decide_lesson("Grock", "Grok", 0);
+        let reply = parse_judge(
+            r#"{"pairs":[{"original":"hello","preferred":"should of","type":"spelling"}],"grammar":[{"message":"they was"}]}"#,
+        );
+        apply_judge(&mut d, reply, false);
+        assert_eq!(d.patterns.len(), 1);
+        assert_eq!(d.patterns[0].surface, "Grok");
+        assert_eq!(d.grammar, vec!["they was".to_string()]);
     }
 }

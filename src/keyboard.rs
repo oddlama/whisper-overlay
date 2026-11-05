@@ -353,6 +353,8 @@ pub fn spawn_virtual_keyboard(
     ui_sender: mpsc::Sender<UiAction>,
 ) -> Result<()> {
     runtime().spawn(async move {
+        // Created on the first non-Voice-Notes type, after `type_text` returns.
+        let mut lesson_tx = None;
         while let Some((session_id, line)) = virtual_keyboard_receiver.recv().await {
             // Strip newlines: upstream appends '\n' per utterance, which a
             // terminal or chat input treats as Enter.
@@ -395,14 +397,10 @@ pub fn spawn_virtual_keyboard(
                 // Nothing was aimed at (no window focused at key-down): type
                 // where focus is, which is the pre-targeting behaviour.
                 Aim::Untargeted => {
-                    if type_text(&payload) && submit {
-                        press_enter();
-                    }
+                    type_then_learn(&payload, submit, &mut lesson_tx);
                 }
                 Aim::Landed => {
-                    if type_text(&payload) && submit {
-                        press_enter();
-                    }
+                    type_then_learn(&payload, submit, &mut lesson_tx);
                     // ydotool exits once it has written to uinput, not once the
                     // compositor has delivered the keys. Handing focus back
                     // immediately drops the tail of a long dictation into the
@@ -671,6 +669,27 @@ fn state_dir() -> PathBuf {
                 .join(".local/state")
         })
         .join("stt-toggle")
+}
+
+/// Type, then either submit Voice Notes or queue a lesson. The watcher is
+/// spawned here and not awaited, so typing does not wait on the transcript.
+fn type_then_learn(
+    payload: &str,
+    submit: bool,
+    lesson_tx: &mut Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) {
+    if !type_text(payload) {
+        return;
+    }
+    if submit {
+        press_enter();
+        return;
+    }
+    if !crate::lesson::should_open_lesson(submit) {
+        return;
+    }
+    let tx = lesson_tx.get_or_insert_with(crate::lesson::spawn_lesson_watcher);
+    crate::lesson::observe_typed(tx, payload);
 }
 
 /// Types the refined text into whatever window has focus.

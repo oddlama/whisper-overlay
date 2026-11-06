@@ -231,6 +231,8 @@ pub(crate) fn discard_flushed_audio(id: u64) {
 
 pub(crate) struct ObservedDictation {
     text: String,
+    /// Line before `apply_token_surfaces`. The HUD names that change. Not typed.
+    heard: String,
     utterance_id: Option<u64>,
     session_id: u64,
 }
@@ -251,6 +253,7 @@ pub(crate) fn spawn_lesson_watcher() -> UnboundedSender<ObservedDictation> {
 pub(crate) fn observe_typed(
     tx: &UnboundedSender<ObservedDictation>,
     payload: &str,
+    heard: &str,
     utterance_id: Option<u64>,
     session_id: u64,
 ) {
@@ -262,6 +265,7 @@ pub(crate) fn observe_typed(
     }
     let note = ObservedDictation {
         text: payload.to_string(),
+        heard: heard.to_string(),
         utterance_id,
         session_id,
     };
@@ -365,6 +369,7 @@ fn drop_unopened(utterance_id: Option<u64>) {
 
 async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictation) {
     let typed = lesson_text(&payload.text);
+    let heard = lesson_text(&payload.heard);
     if typed.is_empty() {
         drop_unopened(payload.utterance_id);
         return;
@@ -386,6 +391,7 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
     mark_preview_open(payload.session_id);
     let session_id = payload.session_id;
     let preview_text = typed.clone();
+    let preview_heard = heard;
     lessons.push(PendingLesson {
         typed,
         session_dir,
@@ -395,7 +401,7 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
         session_id,
     });
     crate::runtime().spawn(async move {
-        preview_grammar(session_id, preview_text).await;
+        preview_grammar(session_id, preview_text, preview_heard).await;
     });
 }
 
@@ -1472,10 +1478,10 @@ fn neighbor_core<'a>(cores: &[Option<&'a str>], index: usize, step: isize) -> Op
     }
 }
 
-/// The dictated line is in the terminal and has not been sent. Show the grammar
-/// finding and the first replacement, then leave that line up long enough to read.
-async fn preview_grammar(session_id: u64, typed: String) {
-    let replacement = first_replacement(&typed);
+/// The typed line is in the terminal and has not been sent. Grammar comes from
+/// that line. The replacement is named from the heard line, before it was replaced.
+async fn preview_grammar(session_id: u64, typed: String, heard: String) {
+    let replacement = first_replacement(&heard);
     if let Some(message) = sent_line_finding(&typed, &[]) {
         show_notice(session_id, Some(&message), replacement).await;
         return;
@@ -1679,6 +1685,35 @@ mod tests {
         .expect("short replacement line");
         assert_eq!(line, "sand → send, after \"the\"");
         assert_eq!(reading_hold_ms(&line), READING_HOLD_MIN_MS);
+    }
+
+    #[test]
+    fn heard_sand_names_the_rule_typed_send_does_not() {
+        use crate::learning::{Correction, LearningFile, Surrounding};
+        let file = LearningFile {
+            corrections: vec![Correction {
+                original: "sand".into(),
+                preferred: "send".into(),
+                surface: Some("send".into()),
+                kind: "spelling".into(),
+                scope: "contextual".into(),
+                surrounding_context: Some(Surrounding {
+                    prev: Some("the".into()),
+                    next: Some(String::new()),
+                }),
+                ..Correction::default()
+            }],
+            ..LearningFile::default()
+        };
+        let heard = replacement_applied("prior to the sand.", &file).expect("heard sand");
+        assert_eq!(heard.original, "sand");
+        assert_eq!(heard.surface, "send");
+        assert_eq!(heard.prev, "the");
+        assert_eq!(
+            notice_line(None, Some(heard)).as_deref(),
+            Some("sand → send, after \"the\"")
+        );
+        assert!(replacement_applied("prior to the send.", &file).is_none());
     }
 
     #[test]

@@ -365,11 +365,11 @@ pub fn spawn_virtual_keyboard(
                 continue;
             }
 
-            let refined_text = refine_text_with_llm(text).await;
+            let heard = refine_text_with_llm(text).await;
             let learned =
                 crate::learning::load_learning_file(&crate::learning::learning_file_path());
             // Contextual surface, else the global pattern. One replacement.
-            let refined_text = crate::learning::apply_token_surfaces(&refined_text, &learned);
+            let refined_text = crate::learning::apply_token_surfaces(&heard, &learned);
 
             // Show the refined text while it is being typed, so the user can see
             // what the LLM did without an extra keypress standing between
@@ -400,10 +400,24 @@ pub fn spawn_virtual_keyboard(
                 // Nothing was aimed at (no window focused at key-down): type
                 // where focus is, which is the pre-targeting behaviour.
                 Aim::Untargeted => {
-                    type_then_learn(&payload, submit, utterance_id, session_id, &mut lesson_tx);
+                    type_then_learn(
+                        &payload,
+                        &heard,
+                        submit,
+                        utterance_id,
+                        session_id,
+                        &mut lesson_tx,
+                    );
                 }
                 Aim::Landed => {
-                    type_then_learn(&payload, submit, utterance_id, session_id, &mut lesson_tx);
+                    type_then_learn(
+                        &payload,
+                        &heard,
+                        submit,
+                        utterance_id,
+                        session_id,
+                        &mut lesson_tx,
+                    );
                     // ydotool exits once it has written to uinput, not once the
                     // compositor has delivered the keys. Handing focus back
                     // immediately drops the tail of a long dictation into the
@@ -685,6 +699,7 @@ fn drop_utterance_audio(utterance_id: Option<u64>) {
 
 fn type_then_learn(
     payload: &str,
+    heard: &str,
     submit: bool,
     utterance_id: Option<u64>,
     session_id: u64,
@@ -704,7 +719,7 @@ fn type_then_learn(
         return;
     }
     let tx = lesson_tx.get_or_insert_with(crate::lesson::spawn_lesson_watcher);
-    crate::lesson::observe_typed(tx, payload, utterance_id, session_id);
+    crate::lesson::observe_typed(tx, payload, heard, utterance_id, session_id);
 }
 
 /// Types the refined text into whatever window has focus.

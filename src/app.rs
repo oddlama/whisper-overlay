@@ -28,6 +28,11 @@ use crate::util::{recv_message, send_audio_data, send_message};
 
 const APP_ID: &str = "org.oddlama.whisper-overlay";
 
+/// A grammar HUD line is shown only while its dictation session is still current.
+pub(crate) fn status_message_current(finding_session: u64, current_session: u64) -> bool {
+    finding_session == current_session
+}
+
 #[derive(Debug)]
 pub enum UiAction {
     /// The second field is the id `offer_flushed_audio` returned for this
@@ -42,7 +47,9 @@ pub enum UiAction {
     /// close the overlay of the one the user just started.
     HideWindow(Option<u64>),
     ShowWindow,
-    StatusMessage(String),
+    /// Grammar finding for `session`. Dropped when that dictation is no longer current,
+    /// so a late judge result does not replace the next transcript or raise the window.
+    StatusMessage(u64, String),
     /// Refined text is staged and waiting for the next hotkey press to paste it.
     Refined(u64, String),
 }
@@ -816,7 +823,10 @@ fn build_ui(app: &Application, opts: Command) {
                     live_text.set_markup("");
                     live_text.set_visible(false);
                 }
-                UiAction::StatusMessage(msg) => {
+                UiAction::StatusMessage(id, msg) => {
+                    if !status_message_current(id, session_id) {
+                        continue;
+                    }
                     let msg = glib::markup_escape_text(&msg);
                     window.set_visible(true);
                     live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
@@ -986,4 +996,21 @@ fn string_difference_ratio(a: &str, b: &str) -> f64 {
     }
     let distance = levenshtein_distance(&a_chars, &b_chars);
     distance as f64 / max_len as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_message_current;
+
+    #[test]
+    fn stale_status_finding_is_dropped() {
+        assert!(
+            !status_message_current(1, 2),
+            "a finding from a session that is no longer current is dropped"
+        );
+        assert!(
+            status_message_current(4, 4),
+            "a finding for the current session is kept"
+        );
+    }
 }

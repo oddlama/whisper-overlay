@@ -13,10 +13,11 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::app::UiAction;
 use crate::learning::{
-    apply_judge, correction_type_name, decide_lesson, parse_judge, LessonDecision,
+    apply_judge, correction_type_name, decide_lesson, parse_judge, sent_line_finding,
+    LessonDecision,
 };
 
-/// At most this many files in the hearing directory. A clip is a wav plus a sidecar.
+/// At most this many hearing clips. A clip is `stem.wav` plus `stem.json`, deleted together.
 const HEARING_CLIP_CAP: usize = 200;
 const JUDGE_SYSTEM: &str = r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line."#;
 
@@ -42,6 +43,8 @@ pub(crate) struct PendingLesson {
     pub(crate) offset: u64,
     pub(crate) deadline_ms: u64,
     pub(crate) pcm: Vec<u8>,
+    /// Dictation session that typed this line. A later session drops its finding.
+    pub(crate) session_id: u64,
 }
 
 /// Voice Notes auto-submits, so there is no edit to learn.
@@ -49,12 +52,13 @@ pub(crate) fn should_open_lesson(voice_notes_submit: bool) -> bool {
     !voice_notes_submit
 }
 
-/// Directory under `root` whose `chat_history.jsonl` has the newest mtime.
-pub(crate) fn newest_session_dir(root: &Path) -> Option<PathBuf> {
+/// Directory under `root` whose `chat_history.jsonl` has the newest mtime,
+/// plus that file's length from the same stat. A failed stat yields nothing.
+pub(crate) fn newest_session_dir(root: &Path) -> Option<(PathBuf, u64)> {
     if !root.is_dir() {
         return None;
     }
-    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let mut best: Option<(SystemTime, PathBuf, u64)> = None;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -80,24 +84,30 @@ pub(crate) fn newest_session_dir(root: &Path) -> Option<PathBuf> {
             if path.file_name().and_then(|name| name.to_str()) != Some("chat_history.jsonl") {
                 continue;
             }
-            let modified = match entry.metadata().and_then(|meta| meta.modified()) {
-                Ok(modified) => modified,
-                Err(_) => continue,
-            };
             let session = match path.parent() {
                 Some(parent) => parent.to_path_buf(),
                 None => continue,
             };
+            let Some((modified, offset)) = ranked_history(entry.metadata()) else {
+                continue;
+            };
             let replace = match &best {
-                Some((best_time, _)) => modified > *best_time,
+                Some((best_time, _, _)) => modified > *best_time,
                 None => true,
             };
             if replace {
-                best = Some((modified, session));
+                best = Some((modified, session, offset));
             }
         }
     }
-    best.map(|(_, session)| session)
+    best.map(|(_, session, offset)| (session, offset))
+}
+
+/// Mtime and length from one stat. A failed stat is not offset 0, so the lesson stays closed.
+fn ranked_history(meta: std::io::Result<fs::Metadata>) -> Option<(SystemTime, u64)> {
+    let meta = meta.ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
 }
 
 /// First `type == "user"` record at or after `offset`. `content[].text` is
@@ -213,6 +223,7 @@ pub(crate) fn discard_flushed_audio(id: u64) {
 pub(crate) struct ObservedDictation {
     text: String,
     utterance_id: Option<u64>,
+    session_id: u64,
 }
 
 pub(crate) fn register_status_ui(sender: mpsc::Sender<UiAction>) {
@@ -232,6 +243,7 @@ pub(crate) fn observe_typed(
     tx: &UnboundedSender<ObservedDictation>,
     payload: &str,
     utterance_id: Option<u64>,
+    session_id: u64,
 ) {
     if payload.is_empty() {
         if let Some(id) = utterance_id {
@@ -242,6 +254,7 @@ pub(crate) fn observe_typed(
     let note = ObservedDictation {
         text: payload.to_string(),
         utterance_id,
+        session_id,
     };
     if tx.send(note).is_err() {
         if let Some(id) = utterance_id {
@@ -348,16 +361,10 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
         return;
     }
     let now = wall_ms();
-    let found = tokio::task::spawn_blocking(move || {
-        let root = sessions_root();
-        let session_dir = newest_session_dir(&root)?;
-        let path = session_dir.join("chat_history.jsonl");
-        let offset = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-        Some((session_dir, offset))
-    })
-    .await
-    .ok()
-    .flatten();
+    let found = tokio::task::spawn_blocking(move || newest_session_dir(&sessions_root()))
+        .await
+        .ok()
+        .flatten();
     let Some((session_dir, offset)) = found else {
         eprintln!("no Grok session to learn from; dropping dictation");
         drop_unopened(payload.utterance_id);
@@ -373,6 +380,7 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
         offset,
         deadline_ms: now.saturating_add(LESSON_WINDOW_MS),
         pcm,
+        session_id: payload.session_id,
     });
 }
 
@@ -437,16 +445,22 @@ async fn poll_lessons(lessons: &mut Vec<PendingLesson>) {
 }
 
 async fn finish_lesson(lessons: &mut Vec<PendingLesson>, sent: &str, now: u64) {
+    let session_id = lessons
+        .iter()
+        .map(|lesson| lesson.session_id)
+        .max()
+        .unwrap_or(0);
     let typed = live_typed(lessons, now);
     let pcm = concat_pcm(lessons);
     let mut decision = close_pending(lessons, sent, now);
     if !typed.is_empty() {
         // The aligner's flag, before `apply_judge` can add pairs.
-        let heavy = !decision.keep_audio;
+        // An unchanged line is not heavy: `keep_audio` is also false then.
+        let heavy = decision.heavy;
         let judge = judge_lesson(&typed, sent).await;
         apply_judge(&mut decision, judge, heavy);
-        if let Some(message) = decision.grammar.first() {
-            publish_grammar(message).await;
+        if let Some(message) = sent_line_finding(sent, &decision.grammar) {
+            publish_grammar(session_id, &message).await;
         }
     }
     let path = crate::learning::learning_file_path();
@@ -511,11 +525,15 @@ fn json_u64(value: &Value, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Corrections, spelling patterns, and `customWords` from `decision`.
-/// Quarantine reason strings are not rows. Returns false when the value was
-/// left untouched because the shape cannot be merged safely.
+/// Corrections, pattern-map entries, `customWords`, and quarantine rows.
+/// Identical text is not a quarantine row. An existing quarantine key is kept.
+/// Returns false when the value was left untouched because there is nothing to
+/// merge or the shape cannot be merged safely.
 fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u64) -> bool {
-    if decision.patterns.is_empty() && decision.custom_words.is_empty() {
+    if decision.patterns.is_empty()
+        && decision.custom_words.is_empty()
+        && decision.quarantined.is_empty()
+    {
         return false;
     }
     if current.is_null() {
@@ -544,7 +562,8 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
         root.insert("customWords".into(), Value::Array(Vec::new()));
     }
 
-    let mut touched = Vec::new();
+    // `bool` is true when this key is a grammar pair that has not reached two uses.
+    let mut touched: Vec<(String, bool)> = Vec::new();
     for pattern in &decision.patterns {
         let original = pattern.key.trim().to_lowercase();
         let surface = pattern.surface.clone();
@@ -552,7 +571,6 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
         if original.is_empty() || preferred.is_empty() || surface.trim().is_empty() {
             continue;
         }
-        touched.push(original.clone());
         let correction_type = correction_type_name(&pattern.kind);
         let identity = format!("{correction_type}|{original}|{preferred}|global||");
         let Some(corrections) = root
@@ -561,11 +579,13 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
         else {
             return false;
         };
+        let mut usage_count = 1u64;
         if let Some(existing) = corrections
             .iter_mut()
             .find(|correction| correction_identity(correction) == identity)
         {
             let count = json_u64(existing, "usageCount").saturating_add(1);
+            usage_count = count;
             let old_last = json_u64(existing, "lastUsed");
             let Some(object) = existing.as_object_mut() else {
                 continue;
@@ -588,6 +608,10 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
                 "lastUsed": now_ms,
             }));
         }
+        if pattern_map_allows(&correction_type, usage_count, decision) {
+            let first_use_grammar = correction_type == "grammar" && usage_count < 2;
+            touched.push((original.clone(), first_use_grammar));
+        }
     }
     if let Some(corrections) = root
         .get_mut("corrections")
@@ -595,7 +619,16 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
     {
         cap_corrections(corrections);
     }
+    // A first-use grammar surface must not replace an existing spelling pattern.
+    let touched: Vec<String> = touched
+        .into_iter()
+        .filter(|(key, first_use_grammar)| {
+            !(*first_use_grammar && spelling_pattern_exists(root, key))
+        })
+        .map(|(key, _)| key)
+        .collect();
     sync_pattern_values(root, &touched);
+    union_quarantine(root, decision);
     if let Some(words) = root
         .get_mut("customWords")
         .and_then(|value| value.as_array_mut())
@@ -618,11 +651,86 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
     true
 }
 
+fn union_quarantine(root: &mut Map<String, Value>, decision: &LessonDecision) {
+    if decision.quarantined.is_empty() {
+        return;
+    }
+    let Some(quarantine) = root
+        .get_mut("quarantine")
+        .and_then(|value| value.as_array_mut())
+    else {
+        return;
+    };
+    for entry in &decision.quarantined {
+        let key = if entry.key.trim().is_empty() {
+            format!(
+                "{}|{}=>{}",
+                correction_type_name(&entry.kind),
+                entry.original.trim().to_lowercase(),
+                entry.preferred.trim().to_lowercase()
+            )
+        } else {
+            entry.key.clone()
+        };
+        let known = quarantine.iter().any(|row| {
+            row.get("key").and_then(|value| value.as_str()) == Some(key.as_str())
+        });
+        if known {
+            continue;
+        }
+        quarantine.push(serde_json::json!({
+            "key": key,
+            "original": entry.original.trim().to_lowercase(),
+            "preferred": entry.preferred.trim().to_lowercase(),
+            "type": correction_type_name(&entry.kind),
+            "reason": entry.reason,
+        }));
+    }
+}
+
 fn bucket_ok(root: &Map<String, Value>, key: &str, is_ok: fn(&Value) -> bool) -> bool {
     match root.get(key) {
         None | Some(Value::Null) => true,
         Some(value) => is_ok(value),
     }
+}
+
+/// Grammar enters the pattern map at `usageCount` 2. A non-heavy lesson whose
+/// only accepted change is that grammar pair may enter on first use, unless
+/// the key already has a spelling pattern.
+fn pattern_map_allows(kind: &str, usage_count: u64, decision: &LessonDecision) -> bool {
+    if kind != "grammar" {
+        return true;
+    }
+    usage_count >= 2 || grammar_first_use_exception(decision)
+}
+
+fn grammar_first_use_exception(decision: &LessonDecision) -> bool {
+    !decision.heavy
+        && decision.patterns.len() == 1
+        && decision
+            .patterns
+            .first()
+            .is_some_and(|pattern| correction_type_name(&pattern.kind) == "grammar")
+}
+
+fn spelling_pattern_exists(root: &Map<String, Value>, key: &str) -> bool {
+    let mapped = root
+        .get("patterns")
+        .and_then(|value| value.as_object())
+        .is_some_and(|patterns| patterns.keys().any(|name| name.eq_ignore_ascii_case(key)));
+    if !mapped {
+        return false;
+    }
+    root.get("corrections")
+        .and_then(|value| value.as_array())
+        .is_some_and(|corrections| {
+            corrections.iter().any(|correction| {
+                field_text(correction, "original").eq_ignore_ascii_case(key)
+                    && field_text(correction, "type").eq_ignore_ascii_case("spelling")
+                    && !field_text(correction, "scope").eq_ignore_ascii_case("contextual")
+            })
+        })
 }
 
 fn sync_pattern_values(root: &mut Map<String, Value>, keys: &[String]) {
@@ -636,6 +744,18 @@ fn sync_pattern_values(root: &mut Map<String, Value>, keys: &[String]) {
     for (index, correction) in corrections.iter().enumerate() {
         let original = field_text(correction, "original").to_lowercase();
         if !keys.iter().any(|key| key == &original) {
+            continue;
+        }
+        // A grammar row below two uses must not supply the pattern while a
+        // spelling correction for that key still exists.
+        if field_text(correction, "type").eq_ignore_ascii_case("grammar")
+            && json_u64(correction, "usageCount") < 2
+            && corrections.iter().any(|other| {
+                field_text(other, "original").eq_ignore_ascii_case(&original)
+                    && field_text(other, "type").eq_ignore_ascii_case("spelling")
+                    && !field_text(other, "scope").eq_ignore_ascii_case("contextual")
+            })
+        {
             continue;
         }
         let surface = correction
@@ -702,7 +822,10 @@ fn cap_corrections(corrections: &mut Vec<Value>) {
 }
 
 fn write_lesson_at(path: &Path, decision: &LessonDecision, now_ms: u64) -> std::io::Result<()> {
-    if decision.patterns.is_empty() && decision.custom_words.is_empty() {
+    if decision.patterns.is_empty()
+        && decision.custom_words.is_empty()
+        && decision.quarantined.is_empty()
+    {
         return Ok(());
     }
     let _lock = acquire_lock(path)?;
@@ -882,7 +1005,12 @@ pub(crate) fn prune_hearing_dir(dir: &Path, max_clips: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut files = Vec::new();
+    struct ClipGroup {
+        stem: String,
+        modified: SystemTime,
+        paths: Vec<PathBuf>,
+    }
+    let mut groups: Vec<ClipGroup> = Vec::new();
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -890,20 +1018,47 @@ pub(crate) fn prune_hearing_dir(dir: &Path, max_clips: usize) {
         if !file_type.is_file() {
             continue;
         }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_suffix(".wav")
+            .or_else(|| name.strip_suffix(".json"))
+        else {
+            continue;
+        };
         let modified = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .unwrap_or(UNIX_EPOCH);
-        let name = entry.file_name().to_string_lossy().into_owned();
-        files.push((modified, name, entry.path()));
+        let path = entry.path();
+        if let Some(group) = groups.iter_mut().find(|group| group.stem == stem) {
+            if modified < group.modified {
+                group.modified = modified;
+            }
+            group.paths.push(path);
+        } else {
+            groups.push(ClipGroup {
+                stem: stem.to_string(),
+                modified,
+                paths: vec![path],
+            });
+        }
     }
-    if files.len() <= max_clips {
+    if groups.len() <= max_clips {
         return;
     }
-    files.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    let drop_count = files.len() - max_clips;
-    for (_, _, path) in files.into_iter().take(drop_count) {
-        let _ = fs::remove_file(path);
+    groups.sort_by(|left, right| {
+        left.modified
+            .cmp(&right.modified)
+            .then(left.stem.cmp(&right.stem))
+    });
+    let drop_count = groups.len() - max_clips;
+    for group in groups.into_iter().take(drop_count) {
+        for path in group.paths {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -956,7 +1111,7 @@ fn save_clip(typed: &str, sent: &str, pairs: &[Value], pcm: &[u8]) {
     prune_hearing_dir(&dir, HEARING_CLIP_CAP);
 }
 
-async fn publish_grammar(message: &str) {
+async fn publish_grammar(session_id: u64, message: &str) {
     let sender = STATUS_UI
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -965,7 +1120,7 @@ async fn publish_grammar(message: &str) {
         return;
     };
     if sender
-        .send(UiAction::StatusMessage(message.to_string()))
+        .send(UiAction::StatusMessage(session_id, message.to_string()))
         .await
         .is_err()
     {
@@ -1033,6 +1188,7 @@ mod tests {
                 offset: 0,
                 deadline_ms: 10,
                 pcm: Vec::new(),
+                session_id: 0,
             },
             PendingLesson {
                 typed: "hello".into(),
@@ -1040,6 +1196,7 @@ mod tests {
                 offset: 0,
                 deadline_ms: 10,
                 pcm: Vec::new(),
+                session_id: 0,
             },
         ];
         let d = close_pending(&mut lessons, "Grok hello", 1);
@@ -1070,6 +1227,7 @@ mod tests {
             offset: 0,
             deadline_ms: 5,
             pcm: Vec::new(),
+            session_id: 0,
         }];
         let d = close_pending(&mut lessons, "Grok", 6);
         assert!(lessons.is_empty());
@@ -1104,13 +1262,15 @@ mod tests {
         fs::write(&newer_file, "{}\n").unwrap();
         set_mtime(&older_file, 10);
         set_mtime(&newer_file, 20);
-        let found = newest_session_dir(&root).unwrap();
+        let (found, offset) = newest_session_dir(&root).unwrap();
         assert_eq!(found, newer);
+        assert_eq!(offset, fs::metadata(&newer_file).unwrap().len());
+        assert_ne!(offset, 0);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn merge_keeps_the_other_writer_and_skips_quarantine_reasons() {
+    fn merge_keeps_the_other_writer_and_unions_quarantine() {
         let dir = std::env::temp_dir().join(format!(
             "whisper-lesson-{}-{}",
             std::process::id(),
@@ -1130,6 +1290,7 @@ mod tests {
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
+            session_id: 0,
         }];
         let decision = close_pending(&mut lessons, "Grok xy", 0);
         assert!(decision
@@ -1162,8 +1323,19 @@ mod tests {
         assert_eq!(grok["lastUsed"], 9);
         assert_eq!(value["patterns"]["grock"], "Grok");
         assert_eq!(value["patterns"]["teh"], "the");
-        assert_eq!(value["quarantine"].as_array().unwrap().len(), 1);
-        assert_eq!(value["quarantine"][0]["key"], "keep");
+        let quarantine = value["quarantine"].as_array().unwrap();
+        assert_eq!(quarantine.len(), 2);
+        assert!(quarantine.iter().any(|row| row["key"] == "keep"));
+        assert!(quarantine.iter().any(|row| {
+            row["key"] == "spelling|ab=>xy"
+                && row["reason"] == "short-token-spelling-pair"
+                && row["type"] == "spelling"
+        }));
+        assert!(value["corrections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|correction| correction["original"] != "ab"));
         let words = value["customWords"].as_array().unwrap();
         assert!(words.iter().any(|word| word == "alpha"));
         for word in &decision.custom_words {
@@ -1194,6 +1366,7 @@ mod tests {
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
+            session_id: 0,
         }];
         let decision = close_pending(&mut lessons, "Grok", 0);
         merge_decision_into(&mut current, &decision, 5);
@@ -1239,6 +1412,7 @@ mod tests {
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
+            session_id: 0,
         }];
         let decision = close_pending(&mut lessons, "Grok", 0);
         merge_decision_into(&mut current, &decision, 5000);
@@ -1275,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_hearing_dir_drops_the_oldest_file() {
+    fn prune_hearing_dir_keeps_two_hundred_paired_stems() {
         let dir = std::env::temp_dir().join(format!(
             "hearing-test-prune-{}-{}",
             std::process::id(),
@@ -1284,19 +1458,210 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for index in 0..201 {
-            let path = dir.join(format!("clip-{index:04}.wav"));
-            std::fs::write(&path, b"x").unwrap();
-            set_mtime(&path, 1_000 + index);
+            let stem = format!("clip-{index:04}");
+            let wav = dir.join(format!("{stem}.wav"));
+            let json = dir.join(format!("{stem}.json"));
+            std::fs::write(&wav, b"x").unwrap();
+            std::fs::write(&json, b"{}\n").unwrap();
+            set_mtime(&wav, 1_000 + index);
+            set_mtime(&json, 1_000 + index);
         }
         prune_hearing_dir(&dir, 200);
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
+        let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        names.sort();
-        assert_eq!(names.len(), 200);
-        assert!(!names.iter().any(|name| name == "clip-0000.wav"));
+        let mut stems: Vec<String> = names
+            .iter()
+            .filter_map(|name| name.strip_suffix(".wav").or_else(|| name.strip_suffix(".json")))
+            .map(str::to_string)
+            .collect();
+        stems.sort();
+        stems.dedup();
+        assert_eq!(stems.len(), 200);
+        assert!(!stems.iter().any(|stem| stem == "clip-0000"));
+        for stem in &stems {
+            assert!(dir.join(format!("{stem}.wav")).is_file(), "{stem} missing wav");
+            assert!(dir.join(format!("{stem}.json")).is_file(), "{stem} missing json");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn heavy_rewrite(typed: &str, sent: &str) -> LessonDecision {
+        let mut lessons = vec![PendingLesson {
+            typed: typed.into(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        close_pending(&mut lessons, sent, 0)
+    }
+
+    #[test]
+    fn short_token_refusal_is_quarantined_without_a_correction() {
+        let mut decision = heavy_rewrite("qqqq qqqw qqqe", "zzzz zzzx zzzc");
+        assert!(decision.heavy);
+        assert!(decision.patterns.is_empty());
+        let reply = parse_judge(
+            r#"{"pairs":[{"original":"ab","preferred":"cd","type":"spelling"}],"grammar":[]}"#,
+        );
+        apply_judge(&mut decision, reply, true);
+        assert!(decision.patterns.iter().all(|pattern| pattern.key != "ab"));
+        let entry = decision
+            .quarantined
+            .iter()
+            .find(|entry| entry.original == "ab")
+            .expect("short token is a quarantine object");
+        assert_eq!(entry.preferred, "cd");
+        assert_eq!(entry.kind, "spelling");
+        assert_eq!(entry.key, "spelling|ab=>cd");
+        assert_eq!(entry.reason, "short-token-spelling-pair");
+        let mut current = serde_json::json!({
+            "quarantine": [{
+                "key": "keep",
+                "original": "nope",
+                "preferred": "nah",
+                "type": "spelling"
+            }]
+        });
+        merge_decision_into(&mut current, &decision, 5);
+        let quarantine = current["quarantine"].as_array().expect("quarantine array");
+        assert!(quarantine.iter().any(|row| row["key"] == "keep"));
+        assert!(quarantine.iter().any(|row| {
+            row["key"] == "spelling|ab=>cd"
+                && row["original"] == "ab"
+                && row["preferred"] == "cd"
+                && row["type"] == "spelling"
+                && row["reason"] == "short-token-spelling-pair"
+        }));
+        let corrections = current.get("corrections").and_then(|value| value.as_array());
+        assert!(corrections
+            .map(|rows| rows.iter().all(|row| row["original"] != "ab"))
+            .unwrap_or(true));
+    }
+
+    #[test]
+    fn failed_stat_does_not_record_offset_zero_or_open_a_lesson() {
+        assert!(
+            ranked_history(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "stat"
+            )))
+            .is_none(),
+            "a failed stat must not become offset 0"
+        );
+        let root = std::env::temp_dir().join(format!(
+            "whisper-stat-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let session = root.join("blocked");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("chat_history.jsonl"), b"not-empty\n").unwrap();
+        let mut perms = fs::metadata(&session).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o644);
+        fs::set_permissions(&session, perms.clone()).unwrap();
+        let opened = newest_session_dir(&root);
+        perms.set_mode(0o755);
+        fs::set_permissions(&session, perms).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            opened.is_none(),
+            "a history that cannot be stat'd does not open a lesson"
+        );
+    }
+
+    #[test]
+    fn sent_should_of_is_a_finding_without_a_correction() {
+        let finding = sent_line_finding("should of", &[]);
+        assert_eq!(
+            finding.as_deref(),
+            Some("Use \"have\" not \"of\" after modal verbs")
+        );
+        let decision = heavy_rewrite("should of", "should of");
+        assert!(decision.patterns.is_empty());
+        assert!(decision.grammar.is_empty());
+        let mut current = serde_json::json!({});
+        assert!(!merge_decision_into(&mut current, &decision, 1));
+        assert!(current.get("corrections").is_none());
+    }
+
+    #[test]
+    fn grammar_usage_count_one_does_not_change_patterns() {
+        let mut decision = heavy_rewrite("qqqq qqqw qqqe", "zzzz zzzx zzzc");
+        assert!(decision.patterns.is_empty(), "the rewrite itself is not a pair");
+        assert!(!decision.keep_audio);
+        let reply = parse_judge(
+            r#"{"pairs":[{"original":"was","preferred":"were","type":"grammar"}],"grammar":[]}"#,
+        );
+        apply_judge(&mut decision, reply, true);
+        let mut current = serde_json::json!({
+            "corrections": [],
+            "patterns": {},
+            "quarantine": [],
+            "customWords": []
+        });
+        assert!(merge_decision_into(&mut current, &decision, 5));
+        let grammar = current["corrections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|correction| correction["original"] == "was")
+            .unwrap();
+        assert_eq!(grammar["type"], "grammar");
+        assert_eq!(grammar["usageCount"], 1);
+        assert_eq!(grammar["surface"], "were");
+        assert!(
+            current["patterns"].get("was").is_none(),
+            "a first accepted grammar pair is stored but not a replacement"
+        );
+
+        assert!(merge_decision_into(&mut current, &decision, 6));
+        let grammar = current["corrections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|correction| correction["original"] == "was")
+            .unwrap();
+        assert_eq!(grammar["usageCount"], 2);
+        assert_eq!(current["patterns"]["was"], "were");
+    }
+
+    #[test]
+    fn first_use_grammar_does_not_replace_a_spelling_pattern() {
+        let mut decision = heavy_rewrite("qqqq qqqw qqqe", "zzzz zzzx zzzc");
+        let reply = parse_judge(
+            r#"{"pairs":[{"original":"was","preferred":"were","type":"grammar"}],"grammar":[]}"#,
+        );
+        apply_judge(&mut decision, reply, true);
+        let mut current = serde_json::json!({
+            "corrections": [{
+                "original": "was",
+                "preferred": "waz",
+                "surface": "Waz",
+                "type": "spelling",
+                "scope": "global",
+                "usageCount": 4,
+                "lastUsed": 10
+            }],
+            "patterns": {"was": "Waz"},
+            "quarantine": [],
+            "customWords": []
+        });
+        assert!(merge_decision_into(&mut current, &decision, 11));
+        assert_eq!(current["patterns"]["was"], "Waz");
+        let grammar = current["corrections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|correction| correction["type"] == "grammar")
+            .unwrap();
+        assert_eq!(grammar["usageCount"], 1);
+        assert_eq!(grammar["surface"], "were");
     }
 
     #[test]
@@ -1307,9 +1672,10 @@ mod tests {
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
+            session_id: 0,
         }];
         let mut decision = close_pending(&mut lessons, "Grok please write the release notes", 0);
-        let heavy = !decision.keep_audio;
+        let heavy = decision.heavy;
         assert!(heavy);
         let reply = parse_judge(
             r#"{"pairs":[{"original":"mcdonald","preferred":"McDonald","type":"capitalization"},{"original":"was","preferred":"were","type":"grammar"}],"grammar":[{"message":"they <was> &"}]}"#,
@@ -1340,6 +1706,9 @@ mod tests {
             .unwrap();
         assert_eq!(grammar["type"], "grammar");
         assert_eq!(grammar["preferred"], "were");
+        assert_eq!(grammar["usageCount"], 1);
+        assert_eq!(current["patterns"]["mcdonald"], "McDonald");
+        assert!(current["patterns"].get("was").is_none());
     }
 
     fn lock_flushed_queue() -> std::sync::MutexGuard<'static, ()> {

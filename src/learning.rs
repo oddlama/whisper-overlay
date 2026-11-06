@@ -39,9 +39,13 @@ pub fn apply_patterns(text: &str, patterns: &[Pattern]) -> String {
 }
 
 /// Comma-separated unique `surface` values. The first occurrence wins.
+/// A surface that fails the punctuation or capitalization rules is left out.
 pub fn glossary_suffix(patterns: &[Pattern]) -> String {
     let mut surfaces: Vec<&str> = Vec::new();
     for pattern in patterns {
+        if rejected_surface(&pattern.surface) {
+            continue;
+        }
         if !surfaces.contains(&pattern.surface.as_str()) {
             surfaces.push(pattern.surface.as_str());
         }
@@ -194,6 +198,9 @@ pub(crate) struct QuarantineEntry {
     pub(crate) preferred: String,
     #[serde(rename = "type")]
     pub(crate) kind: String,
+    /// Plugin reason string. Missing on rows written before this field existed.
+    #[serde(default)]
+    pub(crate) reason: String,
 }
 
 fn replace_token(token: &str, patterns: &[Pattern]) -> String {
@@ -230,13 +237,13 @@ fn alphanumeric_core(token: &str) -> Option<(&str, &str, &str)> {
 fn global_patterns(file: &LearningFile) -> Vec<Pattern> {
     let mut patterns = Vec::new();
     for (key, surface) in &file.patterns {
-        if key.is_empty() || !has_text(surface) {
+        if key.is_empty() || !text_is_usable(surface) {
             continue;
         }
         if file
             .quarantine
             .iter()
-            .any(|entry| entry_matches_pair(entry, key, surface))
+            .any(|entry| entry_matches_pair(entry, "spelling", key, surface))
         {
             continue;
         }
@@ -263,7 +270,7 @@ fn global_patterns(file: &LearningFile) -> Vec<Pattern> {
 }
 
 fn global_surface(token: &str, file: &LearningFile) -> Option<String> {
-    let mut best: Option<(u64, u64, &Correction)> = None;
+    let mut best: Option<(u64, u64, String)> = None;
     for correction in &file.corrections {
         if !is_global_spelling(correction) || !correction.original.eq_ignore_ascii_case(token) {
             continue;
@@ -271,39 +278,48 @@ fn global_surface(token: &str, file: &LearningFile) -> Option<String> {
         if correction_quarantined(file, correction) {
             continue;
         }
+        let Some(surface) = correction_global_text(correction, token, file) else {
+            continue;
+        };
         let rank = (correction.usage_count, correction.last_used);
         if best
             .as_ref()
             .map(|(usage, last, _)| rank > (*usage, *last))
             .unwrap_or(true)
         {
-            best = Some((rank.0, rank.1, correction));
+            best = Some((rank.0, rank.1, surface));
         }
     }
-    if let Some((_, _, correction)) = best {
-        if let Some(surface) = correction.surface.as_deref() {
-            if has_text(surface) {
-                return Some(surface.to_string());
-            }
-        }
-        if let Some(surface) = unquarantined_pattern(token, file) {
-            return Some(surface);
-        }
-        if has_text(&correction.preferred) {
-            return Some(correction.preferred.clone());
+    best.map(|(_, _, surface)| surface)
+        .or_else(|| unquarantined_pattern(token, file))
+}
+
+/// Surface, then the pattern map, then `preferred`. A rejected string is skipped
+/// for this load. A rejected stored surface does not fall through to another copy.
+fn correction_global_text(
+    correction: &Correction,
+    token: &str,
+    file: &LearningFile,
+) -> Option<String> {
+    if let Some(surface) = correction.surface.as_deref() {
+        if has_text(surface) {
+            return acceptable_text(surface);
         }
     }
-    unquarantined_pattern(token, file)
+    if let Some(surface) = unquarantined_pattern(token, file) {
+        return Some(surface);
+    }
+    acceptable_text(&correction.preferred)
 }
 
 fn unquarantined_pattern(token: &str, file: &LearningFile) -> Option<String> {
     for (key, surface) in &file.patterns {
         if key.eq_ignore_ascii_case(token)
-            && has_text(surface)
+            && text_is_usable(surface)
             && !file
                 .quarantine
                 .iter()
-                .any(|entry| entry_matches_pair(entry, key, surface))
+                .any(|entry| entry_matches_pair(entry, "spelling", key, surface))
         {
             return Some(surface.clone());
         }
@@ -361,14 +377,26 @@ fn is_global_spelling(correction: &Correction) -> bool {
 fn shown_surface(correction: &Correction) -> Option<String> {
     if let Some(surface) = correction.surface.as_deref() {
         if has_text(surface) {
-            return Some(surface.to_string());
+            return acceptable_text(surface);
         }
     }
-    if has_text(&correction.preferred) {
-        Some(correction.preferred.clone())
+    acceptable_text(&correction.preferred)
+}
+
+fn text_is_usable(text: &str) -> bool {
+    has_text(text) && !rejected_surface(text)
+}
+
+fn acceptable_text(text: &str) -> Option<String> {
+    if text_is_usable(text) {
+        Some(text.to_string())
     } else {
         None
     }
+}
+
+fn rejected_surface(text: &str) -> bool {
+    punctuation_reason(text).is_some() || capitalization_reason(text).is_some()
 }
 
 fn has_text(value: &str) -> bool {
@@ -376,35 +404,51 @@ fn has_text(value: &str) -> bool {
 }
 
 fn correction_quarantined(file: &LearningFile, correction: &Correction) -> bool {
-    if file
-        .quarantine
-        .iter()
-        .any(|entry| entry_matches_pair(entry, &correction.original, &correction.preferred))
-    {
+    let kind = correction.kind.as_str();
+    if file.quarantine.iter().any(|entry| {
+        entry_matches_pair(entry, kind, &correction.original, &correction.preferred)
+    }) {
         return true;
     }
     correction.surface.as_deref().is_some_and(|surface| {
         file.quarantine
             .iter()
-            .any(|entry| entry_matches_pair(entry, &correction.original, surface))
+            .any(|entry| entry_matches_pair(entry, kind, &correction.original, surface))
     })
 }
 
-fn entry_matches_pair(entry: &QuarantineEntry, original: &str, preferred: &str) -> bool {
-    if !entry.kind.is_empty() && !entry.kind.eq_ignore_ascii_case("spelling") {
-        return false;
+/// Empty `kind` still matches spelling, so older rows keep suppressing spelling pairs.
+/// Grammar and capitalization match only their own type.
+fn kinds_compatible(entry_kind: &str, pair_kind: &str) -> bool {
+    let pair_kind = if pair_kind.trim().is_empty() {
+        "spelling"
+    } else {
+        pair_kind
+    };
+    if entry_kind.trim().is_empty() {
+        return pair_kind.eq_ignore_ascii_case("spelling");
     }
+    entry_kind.eq_ignore_ascii_case(pair_kind)
+}
+
+fn entry_matches_pair(
+    entry: &QuarantineEntry,
+    kind: &str,
+    original: &str,
+    preferred: &str,
+) -> bool {
     if !entry.original.is_empty() || !entry.preferred.is_empty() {
-        return entry.original.eq_ignore_ascii_case(original)
+        return kinds_compatible(&entry.kind, kind)
+            && entry.original.eq_ignore_ascii_case(original)
             && entry.preferred.eq_ignore_ascii_case(preferred);
     }
-    let Some((kind, rest)) = entry.key.split_once('|') else {
+    let Some((key_kind, rest)) = entry.key.split_once('|') else {
         return false;
     };
     let Some((key_original, key_preferred)) = rest.split_once("=>") else {
         return false;
     };
-    (kind.is_empty() || kind.eq_ignore_ascii_case("spelling"))
+    kinds_compatible(key_kind, kind)
         && key_original.eq_ignore_ascii_case(original)
         && key_preferred.eq_ignore_ascii_case(preferred)
 }
@@ -456,9 +500,14 @@ static RECENT_SPELLING: Mutex<Vec<SpellingAttempt>> = Mutex::new(Vec::new());
 pub(crate) struct LessonDecision {
     pub(crate) patterns: Vec<Pattern>,
     pub(crate) custom_words: Vec<String>,
-    pub(crate) quarantined: Vec<String>,
+    pub(crate) quarantined: Vec<QuarantineEntry>,
     pub(crate) grammar: Vec<String>,
+    /// Set only when every aligner change was an accepted spelling pair and
+    /// there was at least one. An unchanged line stays false.
     pub(crate) keep_audio: bool,
+    /// An insert, delete, or rejected swap. An unchanged line is not heavy,
+    /// so judge pairs stay off it. Not the inverse of `keep_audio`.
+    pub(crate) heavy: bool,
     /// Clock from `decide_lesson`. `apply_judge` reuses it so both calls share one burst window.
     now_ms: u64,
 }
@@ -518,8 +567,8 @@ enum Step {
     Ins,
 }
 
-/// Token alignment plus the spelling guard. `keep_audio` stays set only when
-/// every change is an accepted spelling pair.
+/// Token alignment plus the spelling guard. Hearing audio stays only when
+/// every change was an accepted spelling pair and there was at least one.
 pub(crate) fn decide_lesson(typed: &str, sent: &str, now_ms: u64) -> LessonDecision {
     let file = load_learning_file(&learning_file_path());
     let mut known = loaded_words(&file);
@@ -528,29 +577,32 @@ pub(crate) fn decide_lesson(typed: &str, sent: &str, now_ms: u64) -> LessonDecis
         custom_words: Vec::new(),
         quarantined: Vec::new(),
         grammar: Vec::new(),
-        keep_audio: true,
+        keep_audio: false,
+        heavy: false,
         now_ms,
     };
     let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
     let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
+    let mut accepted_spelling = 0usize;
     for op in align_tokens(&typed_tokens, &sent_tokens) {
         match op {
             AlignOp::Same => {}
-            AlignOp::Del | AlignOp::Ins => decision.keep_audio = false,
-            AlignOp::Sub(original, preferred) => {
-                if !take_pair(
-                    &mut decision,
-                    &mut known,
-                    original,
-                    preferred,
-                    "spelling",
-                    now_ms,
-                ) {
-                    decision.keep_audio = false;
-                }
-            }
+            AlignOp::Del | AlignOp::Ins => decision.heavy = true,
+            AlignOp::Sub(original, preferred) => match take_pair(
+                &mut decision,
+                &mut known,
+                original,
+                preferred,
+                "spelling",
+                now_ms,
+            ) {
+                PairFate::Accept => accepted_spelling += 1,
+                PairFate::Drop => {}
+                PairFate::Quarantine(_) => decision.heavy = true,
+            },
         }
     }
+    decision.keep_audio = accepted_spelling > 0 && !decision.heavy;
     decision
 }
 
@@ -622,8 +674,9 @@ fn take_pair(
     preferred: &str,
     kind: &str,
     now_ms: u64,
-) -> bool {
-    match judge_pair(original, preferred, kind, now_ms) {
+) -> PairFate {
+    let fate = judge_pair(original, preferred, kind, now_ms);
+    match fate {
         PairFate::Accept => {
             let preferred = preferred.trim();
             push_pattern(
@@ -633,14 +686,41 @@ fn take_pair(
                 kind,
             );
             add_custom_words(decision, known, preferred);
-            true
         }
-        PairFate::Drop => true,
+        PairFate::Drop => {}
         PairFate::Quarantine(reason) => {
-            decision.quarantined.push(reason.to_string());
-            false
+            let original = original.trim();
+            let preferred = preferred.trim();
+            let kind_name = correction_type_name(kind);
+            decision.quarantined.push(QuarantineEntry {
+                key: format!(
+                    "{kind_name}|{}=>{}",
+                    original.to_lowercase(),
+                    preferred.to_lowercase()
+                ),
+                original: original.to_string(),
+                preferred: preferred.to_string(),
+                kind: kind_name.to_string(),
+                reason: reason.to_string(),
+            });
         }
     }
+    fate
+}
+
+/// Deterministic punctuation and capitalization, then the judge's grammar
+/// messages. The first problem wins. Nothing here is stored as a pair.
+pub(crate) fn sent_line_finding(sent: &str, judge_grammar: &[String]) -> Option<String> {
+    if let Some(reason) = punctuation_reason(sent) {
+        return Some(reason.to_string());
+    }
+    if let Some(reason) = capitalization_reason(sent) {
+        return Some(reason.to_string());
+    }
+    judge_grammar
+        .iter()
+        .find(|message| !message.trim().is_empty())
+        .cloned()
 }
 
 enum CorrectionKind {
@@ -1063,6 +1143,7 @@ pub(crate) fn sample_file_quarantine_grock_global_and_contextual_grok() -> Learn
             original: "grock".into(),
             preferred: "grok".into(),
             kind: "spelling".into(),
+            reason: String::new(),
         }],
         custom_words: Vec::new(),
     }
@@ -1147,6 +1228,48 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_lesson_does_not_keep_audio() {
+        point_at_empty_learning_file();
+        let decision = decide_lesson("leave this line", "leave this line", 0);
+        assert!(decision.patterns.is_empty());
+        assert!(
+            !decision.keep_audio,
+            "an unchanged sent line teaches nothing and keeps no hearing audio"
+        );
+    }
+
+    #[test]
+    fn stored_should_of_is_not_returned_and_stays_in_the_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-should-of-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learning-data.json");
+        let body = r#"{"corrections":[{"original":"should","preferred":"should of","surface":"should of","type":"spelling","scope":"global","usageCount":2,"lastUsed":4},{"original":"hello","preferred":"hello.world","surface":"Hello.World","type":"spelling","scope":"global","usageCount":1,"lastUsed":3},{"original":"gap","preferred":"a   b","surface":"a   b","type":"spelling","scope":"global","usageCount":1,"lastUsed":2}],"patterns":{"should":"should of","hello":"Hello.World","gap":"a   b"},"quarantine":[],"customWords":[]}"#;
+        std::fs::write(&path, body).unwrap();
+        let file = load_learning_file(&path);
+        assert!(
+            surface_for_token("should", None, None, &file).is_none(),
+            "modal of must not be typed"
+        );
+        assert!(surface_for_token("hello", None, None, &file).is_none());
+        assert!(surface_for_token("gap", None, None, &file).is_none());
+        let patterns = load_global_patterns(&path);
+        let suffix = glossary_suffix(&patterns);
+        assert!(!suffix.contains("should of"));
+        assert!(!suffix.contains("Hello.World"));
+        assert!(!suffix.contains("a   b"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn zero_clock_does_not_poison_a_later_lesson() {
         point_at_empty_learning_file();
         for _ in 0..12 {
@@ -1173,9 +1296,10 @@ mod tests {
                 && pattern.surface == "McDonald"
                 && pattern.kind == "capitalization"
         }));
-        assert!(d
-            .quarantined
-            .iter()
-            .any(|reason| reason == "\"I\" must always be capitalized"));
+        assert!(d.quarantined.iter().any(|entry| {
+            entry.reason == "\"I\" must always be capitalized"
+                && entry.kind == "capitalization"
+                && entry.key == "capitalization|i=>i"
+        }));
     }
 }

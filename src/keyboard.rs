@@ -400,10 +400,10 @@ pub fn spawn_virtual_keyboard(
                 // Nothing was aimed at (no window focused at key-down): type
                 // where focus is, which is the pre-targeting behaviour.
                 Aim::Untargeted => {
-                    type_then_learn(&payload, submit, utterance_id, &mut lesson_tx);
+                    type_then_learn(&payload, submit, utterance_id, session_id, &mut lesson_tx);
                 }
                 Aim::Landed => {
-                    type_then_learn(&payload, submit, utterance_id, &mut lesson_tx);
+                    type_then_learn(&payload, submit, utterance_id, session_id, &mut lesson_tx);
                     // ydotool exits once it has written to uinput, not once the
                     // compositor has delivered the keys. Handing focus back
                     // immediately drops the tail of a long dictation into the
@@ -687,6 +687,7 @@ fn type_then_learn(
     payload: &str,
     submit: bool,
     utterance_id: Option<u64>,
+    session_id: u64,
     lesson_tx: &mut Option<tokio::sync::mpsc::UnboundedSender<crate::lesson::ObservedDictation>>,
 ) {
     if !type_text(payload) {
@@ -703,7 +704,7 @@ fn type_then_learn(
         return;
     }
     let tx = lesson_tx.get_or_insert_with(crate::lesson::spawn_lesson_watcher);
-    crate::lesson::observe_typed(tx, payload, utterance_id);
+    crate::lesson::observe_typed(tx, payload, utterance_id, session_id);
 }
 
 /// Types the refined text into whatever window has focus.

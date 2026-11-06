@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::app::UiAction;
 use crate::learning::{
     apply_judge, correction_type_name, decide_lesson, kept_original_contexts, parse_judge,
-    sent_line_finding, LessonDecision,
+    sent_line_finding, surface_for_token, LearningFile, LessonDecision,
 };
 
 /// At most this many hearing clips. A clip is `stem.wav` plus `stem.json`, deleted together.
@@ -1338,18 +1338,162 @@ fn take_preview(session_id: u64) -> bool {
         .remove(&session_id)
 }
 
-/// The dictated line is in the terminal and has not been sent. Show the first
-/// grammar problem now, then leave it up long enough to read.
+/// Words named on the HUD when `surface_for_token` changes one typed token.
+/// `prev` is that token's previous neighbor. Empty means that side is absent.
+struct ReplacementNotice {
+    original: String,
+    surface: String,
+    prev: String,
+}
+
+/// Grammar finding, then the replacement. `None` when both are empty.
+/// A grammar finding that does not end with `.`, `!`, or `?` gains a period.
+fn notice_line(grammar: Option<&str>, replacement: Option<ReplacementNotice>) -> Option<String> {
+    let grammar = grammar.map(str::trim).filter(|text| !text.is_empty());
+    let replacement = replacement.as_ref().and_then(replacement_phrase);
+    match (grammar, replacement) {
+        (None, None) => None,
+        (Some(grammar), None) => Some(closed_sentence(grammar)),
+        (None, Some(replacement)) => Some(replacement),
+        (Some(grammar), Some(replacement)) => {
+            Some(format!("{} {replacement}", closed_sentence(grammar)))
+        }
+    }
+}
+
+fn closed_sentence(grammar: &str) -> String {
+    if matches!(grammar.chars().next_back(), Some('.' | '!' | '?')) {
+        grammar.to_string()
+    } else {
+        format!("{grammar}.")
+    }
+}
+
+fn replacement_phrase(notice: &ReplacementNotice) -> Option<String> {
+    let original = notice.original.trim();
+    let surface = notice.surface.trim();
+    if original.is_empty() && surface.is_empty() {
+        return None;
+    }
+    let prev = notice.prev.trim();
+    if prev.is_empty() {
+        Some(format!("{original} → {surface}"))
+    } else {
+        Some(format!("{original} → {surface}, after \"{prev}\""))
+    }
+}
+
+/// First visible change `surface_for_token` applies on this line.
+/// Neighbors are the previous and next alphanumeric cores. A missing core is absent.
+fn first_replacement(typed: &str) -> Option<ReplacementNotice> {
+    if typed.is_empty() {
+        return None;
+    }
+    let file = crate::learning::load_learning_file(&crate::learning::learning_file_path());
+    if file.corrections.is_empty() && file.patterns.is_empty() {
+        return None;
+    }
+    replacement_applied(typed, &file)
+}
+
+fn replacement_applied(typed: &str, file: &LearningFile) -> Option<ReplacementNotice> {
+    let spans = whitespace_spans(typed);
+    let cores: Vec<Option<&str>> = spans
+        .iter()
+        .map(|(start, end)| alphanumeric_core(&typed[*start..*end]).map(|(_, core, _)| core))
+        .collect();
+    for (index, (start, end)) in spans.iter().copied().enumerate() {
+        let Some((_, core, _)) = alphanumeric_core(&typed[start..end]) else {
+            continue;
+        };
+        let prev = neighbor_core(&cores, index, -1);
+        let next = neighbor_core(&cores, index, 1);
+        let Some(surface) = surface_for_token(core, prev, next, file) else {
+            continue;
+        };
+        let surface = surface.trim();
+        if surface.is_empty() || surface == core {
+            continue;
+        }
+        return Some(ReplacementNotice {
+            original: core.to_string(),
+            surface: surface.to_string(),
+            prev: prev.unwrap_or("").to_string(),
+        });
+    }
+    None
+}
+
+fn whitespace_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    let mut offset = 0usize;
+    while !rest.is_empty() {
+        let ws_len = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        rest = &rest[ws_len..];
+        offset += ws_len;
+        if rest.is_empty() {
+            break;
+        }
+        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        spans.push((offset, offset + token_len));
+        rest = &rest[token_len..];
+        offset += token_len;
+    }
+    spans
+}
+
+/// Leading punctuation, one alphanumeric run, then trailing punctuation.
+/// Internal punctuation means this token has no single core.
+fn alphanumeric_core(token: &str) -> Option<(&str, &str, &str)> {
+    let start = token.find(|c: char| c.is_alphanumeric())?;
+    let end_char = token.rfind(|c: char| c.is_alphanumeric())?;
+    let end = end_char + token[end_char..].chars().next()?.len_utf8();
+    let core = &token[start..end];
+    if core.chars().all(|c| c.is_alphanumeric()) {
+        Some((&token[..start], core, &token[end..]))
+    } else {
+        None
+    }
+}
+
+fn neighbor_core<'a>(cores: &[Option<&'a str>], index: usize, step: isize) -> Option<&'a str> {
+    let mut cursor = index as isize;
+    loop {
+        cursor += step;
+        if cursor < 0 || cursor >= cores.len() as isize {
+            return None;
+        }
+        if let Some(core) = cores[cursor as usize] {
+            return Some(core);
+        }
+    }
+}
+
+/// The dictated line is in the terminal and has not been sent. Show the grammar
+/// finding and the first replacement, then leave that line up long enough to read.
 async fn preview_grammar(session_id: u64, typed: String) {
+    let replacement = first_replacement(&typed);
     if let Some(message) = sent_line_finding(&typed, &[]) {
-        show_for_reading(session_id, message).await;
+        show_notice(session_id, Some(&message), replacement).await;
         return;
     }
     let judge = judge_lesson(&typed, &typed).await;
     if !preview_is_open(session_id) {
         return;
     }
-    if let Some(message) = sent_line_finding(&typed, &judge.grammar) {
+    let grammar = sent_line_finding(&typed, &judge.grammar);
+    show_notice(session_id, grammar.as_deref(), replacement).await;
+}
+
+async fn show_notice(
+    session_id: u64,
+    grammar: Option<&str>,
+    replacement: Option<ReplacementNotice>,
+) {
+    if let Some(message) = notice_line(grammar, replacement) {
         show_for_reading(session_id, message).await;
     }
 }
@@ -1457,6 +1601,84 @@ mod tests {
         assert_eq!(reading_hold_ms(notice.trim()), words * 60_000 / READING_WPM);
         let huge = "word ".repeat(500);
         assert_eq!(reading_hold_ms(huge.trim()), READING_HOLD_MAX_MS);
+    }
+
+    #[test]
+    fn notice_names_the_neighbor() {
+        let after_the = ReplacementNotice {
+            original: "sand".into(),
+            surface: "send".into(),
+            prev: "the".into(),
+        };
+        assert_eq!(
+            notice_line(None, Some(after_the)).as_deref(),
+            Some("sand → send, after \"the\"")
+        );
+        let no_neighbor = ReplacementNotice {
+            original: "Grock".into(),
+            surface: "Grok".into(),
+            prev: String::new(),
+        };
+        assert_eq!(
+            notice_line(None, Some(no_neighbor)).as_deref(),
+            Some("Grock → Grok")
+        );
+    }
+
+    #[test]
+    fn notice_puts_grammar_first() {
+        let replacement = ReplacementNotice {
+            original: "sand".into(),
+            surface: "send".into(),
+            prev: "the".into(),
+        };
+        assert_eq!(
+            notice_line(
+                Some("Use \"have\" not \"of\" after modal verbs"),
+                Some(replacement),
+            )
+            .as_deref(),
+            Some("Use \"have\" not \"of\" after modal verbs. sand → send, after \"the\"")
+        );
+        assert_eq!(
+            notice_line(Some("Use \"have\" not \"of\" after modal verbs"), None).as_deref(),
+            Some("Use \"have\" not \"of\" after modal verbs.")
+        );
+        assert_eq!(
+            notice_line(Some("Already done."), None).as_deref(),
+            Some("Already done.")
+        );
+        assert_eq!(
+            notice_line(Some("Really?"), None).as_deref(),
+            Some("Really?")
+        );
+        assert_eq!(notice_line(Some("Stop!"), None).as_deref(), Some("Stop!"));
+        let alone = ReplacementNotice {
+            original: "sand".into(),
+            surface: "send".into(),
+            prev: "the".into(),
+        };
+        assert_eq!(
+            notice_line(None, Some(alone)).as_deref(),
+            Some("sand → send, after \"the\"")
+        );
+        assert_eq!(notice_line(None, None), None);
+        assert_eq!(notice_line(Some("   "), None), None);
+    }
+
+    #[test]
+    fn notice_uses_the_reading_hold() {
+        let line = notice_line(
+            None,
+            Some(ReplacementNotice {
+                original: "sand".into(),
+                surface: "send".into(),
+                prev: "the".into(),
+            }),
+        )
+        .expect("short replacement line");
+        assert_eq!(line, "sand → send, after \"the\"");
+        assert_eq!(reading_hold_ms(&line), READING_HOLD_MIN_MS);
     }
 
     #[test]

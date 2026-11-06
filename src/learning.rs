@@ -290,14 +290,41 @@ fn global_surface(token: &str, file: &LearningFile) -> Option<String> {
             best = Some((rank.0, rank.1, surface));
         }
     }
-    let surface = best
-        .map(|(_, _, surface)| surface)
-        .or_else(|| unquarantined_pattern(token, file))?;
-    // A pair of dictionary words is not a new global spelling.
-    if both_known_words(token, &surface, known_words()) {
+    if let Some((_, _, surface)) = best {
+        if passes_known_word_gate(token, &surface, file) {
+            return Some(surface);
+        }
+    }
+    let surface = unquarantined_pattern(token, file)?;
+    if !passes_known_word_gate(token, &surface, file) {
         return None;
     }
     Some(surface)
+}
+
+/// A dictionary pair is not a global spelling. Grammar and capitalization
+/// still apply when a correction of that kind has this original and preferred.
+fn passes_known_word_gate(token: &str, surface: &str, file: &LearningFile) -> bool {
+    if !both_known_words(token, surface, known_words()) {
+        return true;
+    }
+    file.corrections.iter().any(|correction| {
+        if correction_quarantined(file, correction) {
+            return false;
+        }
+        let kind = correction.kind.trim();
+        let non_spelling =
+            kind.eq_ignore_ascii_case("grammar") || kind.eq_ignore_ascii_case("capitalization");
+        non_spelling
+            && correction
+                .original
+                .trim()
+                .eq_ignore_ascii_case(token.trim())
+            && correction
+                .preferred
+                .trim()
+                .eq_ignore_ascii_case(surface.trim())
+    })
 }
 
 const SYSTEM_WORD_LIST: &str = "/usr/share/dict/words";
@@ -706,6 +733,104 @@ pub(crate) fn kept_original_contexts(typed: &str, sent: &str) -> Vec<(String, St
         }
     }
     kept
+}
+
+pub(crate) struct RevertedToken {
+    /// Heard letter core. This is the contextual row's original.
+    pub(crate) heard: String,
+    /// Typed letter core. The reverse pair uses this as its original.
+    pub(crate) typed: String,
+    pub(crate) prev: String,
+    pub(crate) next: String,
+}
+
+/// Sent core matches the heard core and the typed core does not.
+/// `prev` and `next` are that sent token's neighbor cores. A missing side is `""`.
+pub(crate) fn reverted_applied(heard: &str, typed: &str, sent: &str) -> Vec<RevertedToken> {
+    let heard_tokens: Vec<&str> = heard.split_whitespace().collect();
+    let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
+    let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
+    let heard_for_typed = heard_aligned_to_typed(&heard_tokens, &typed_tokens);
+    let ops = align_tokens(&typed_tokens, &sent_tokens);
+    let mut typed_index = 0usize;
+    let mut sent_index = 0usize;
+    let mut found = Vec::new();
+    for op in ops {
+        match op {
+            AlignOp::Same => {
+                typed_index += 1;
+                sent_index += 1;
+            }
+            AlignOp::Sub(original, preferred) => {
+                if let Some(heard_token) = heard_for_typed.get(typed_index).copied().flatten() {
+                    if letter_cores_equal(preferred, heard_token)
+                        && !letter_cores_equal(original, heard_token)
+                    {
+                        if let (Some(heard_core), Some(typed_core)) =
+                            (letter_core(heard_token), letter_core(original))
+                        {
+                            found.push(RevertedToken {
+                                heard: heard_core.to_ascii_lowercase(),
+                                typed: typed_core.to_ascii_lowercase(),
+                                prev: kept_neighbor(&sent_tokens, sent_index, -1),
+                                next: kept_neighbor(&sent_tokens, sent_index, 1),
+                            });
+                        }
+                    }
+                }
+                typed_index += 1;
+                sent_index += 1;
+            }
+            AlignOp::Del => typed_index += 1,
+            AlignOp::Ins => sent_index += 1,
+        }
+    }
+    found
+}
+
+fn heard_aligned_to_typed<'a>(heard: &[&'a str], typed: &[&'a str]) -> Vec<Option<&'a str>> {
+    if heard.len() == typed.len() {
+        return heard.iter().copied().map(Some).collect();
+    }
+    let mut map = vec![None; typed.len()];
+    let ops = align_tokens(heard, typed);
+    let mut heard_index = 0usize;
+    let mut typed_index = 0usize;
+    for op in ops {
+        match op {
+            AlignOp::Same | AlignOp::Sub(_, _) => {
+                if typed_index < map.len() {
+                    map[typed_index] = heard.get(heard_index).copied();
+                }
+                heard_index += 1;
+                typed_index += 1;
+            }
+            AlignOp::Del => heard_index += 1,
+            AlignOp::Ins => typed_index += 1,
+        }
+    }
+    map
+}
+
+/// Drop `typed → sent` where that sent core is the heard word the rule replaced.
+pub(crate) fn omit_reverted_pairs(
+    decision: &mut LessonDecision,
+    heard: &str,
+    typed: &str,
+    sent: &str,
+) {
+    let reverts = reverted_applied(heard, typed, sent);
+    if reverts.is_empty() {
+        return;
+    }
+    decision.patterns.retain(|pattern| {
+        let surface = letter_core(&pattern.surface)
+            .map(|core| core.to_ascii_lowercase())
+            .unwrap_or_else(|| pattern.surface.trim().to_ascii_lowercase());
+        !reverts.iter().any(|revert| {
+            pattern.key.eq_ignore_ascii_case(&revert.typed) && surface == revert.heard
+        })
+    });
 }
 
 fn push_kept_context(kept: &mut Vec<(String, String, String)>, tokens: &[&str], index: usize) {
@@ -1440,13 +1565,14 @@ mod tests {
         }));
     }
 
-    /// `sand` and `send` are known. `grock` is not. Cleared before the process continues.
+    /// `sand`, `send`, `was`, `were`, and `i` are known. `grock` is not.
+    /// Cleared before the process continues. The path is cached on first read.
     fn with_dictation_word_list(body: impl FnOnce()) {
         use std::sync::Mutex;
         static LOCK: Mutex<()> = Mutex::new(());
         let _guard = LOCK.lock().expect("dictation word list lock");
         let path = std::env::temp_dir().join("whisper-overlay-dictation-word-list.txt");
-        std::fs::write(&path, "sand\nsend\n").expect("dictation word list");
+        std::fs::write(&path, "sand\nsend\nwas\nwere\ni\n").expect("dictation word list");
         std::env::set_var("DICTATION_WORD_LIST", &path);
         body();
         std::env::remove_var("DICTATION_WORD_LIST");
@@ -1504,6 +1630,37 @@ mod tests {
             assert_eq!(
                 surface_for_token("Grock", None, None, &file).as_deref(),
                 Some("Grok")
+            );
+        });
+    }
+
+    #[test]
+    fn grammar_pattern_of_known_words_still_applies() {
+        with_dictation_word_list(|| {
+            let mut patterns = BTreeMap::new();
+            patterns.insert("was".into(), "were".into());
+            patterns.insert("sand".into(), "send".into());
+            let file = LearningFile {
+                corrections: vec![Correction {
+                    original: "was".into(),
+                    preferred: "were".into(),
+                    surface: Some("were".into()),
+                    kind: "grammar".into(),
+                    scope: "global".into(),
+                    usage_count: 2,
+                    last_used: 2,
+                    ..Correction::default()
+                }],
+                patterns,
+                ..LearningFile::default()
+            };
+            assert_eq!(
+                surface_for_token("was", None, None, &file).as_deref(),
+                Some("were")
+            );
+            assert_eq!(
+                surface_for_token("sand", None, None, &file).as_deref(),
+                None
             );
         });
     }

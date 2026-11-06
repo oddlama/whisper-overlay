@@ -13,8 +13,9 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::app::UiAction;
 use crate::learning::{
-    apply_judge, correction_type_name, decide_lesson, kept_original_contexts, parse_judge,
-    sent_line_finding, surface_for_token, LearningFile, LessonDecision,
+    apply_judge, correction_type_name, decide_lesson, kept_original_contexts, omit_reverted_pairs,
+    parse_judge, reverted_applied, sent_line_finding, surface_for_token, LearningFile,
+    LessonDecision,
 };
 
 /// At most this many hearing clips. A clip is `stem.wav` plus `stem.json`, deleted together.
@@ -46,6 +47,8 @@ static PREVIEW_OPEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new
 
 pub(crate) struct PendingLesson {
     pub(crate) typed: String,
+    /// Refined line before `apply_token_surfaces`. Kept until close.
+    pub(crate) heard: String,
     pub(crate) session_dir: PathBuf,
     pub(crate) offset: u64,
     pub(crate) deadline_ms: u64,
@@ -147,11 +150,14 @@ pub(crate) fn close_pending(
     now_ms: u64,
 ) -> LessonDecision {
     let typed = live_typed(lessons, now_ms);
+    let heard = live_heard(lessons, now_ms);
     lessons.clear();
     if typed.is_empty() {
         return quiet_lesson();
     }
-    decide_lesson(&typed, sent, now_ms)
+    let mut decision = decide_lesson(&typed, sent, now_ms);
+    omit_reverted_pairs(&mut decision, &heard, &typed, sent);
+    decision
 }
 
 fn live_typed(lessons: &[PendingLesson], now_ms: u64) -> String {
@@ -159,6 +165,16 @@ fn live_typed(lessons: &[PendingLesson], now_ms: u64) -> String {
         .iter()
         .filter(|lesson| now_ms <= lesson.deadline_ms)
         .map(|lesson| lesson.typed.as_str())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn live_heard(lessons: &[PendingLesson], now_ms: u64) -> String {
+    lessons
+        .iter()
+        .filter(|lesson| now_ms <= lesson.deadline_ms)
+        .map(|lesson| lesson.heard.as_str())
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -391,9 +407,10 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
     mark_preview_open(payload.session_id);
     let session_id = payload.session_id;
     let preview_text = typed.clone();
-    let preview_heard = heard;
+    let preview_heard = heard.clone();
     lessons.push(PendingLesson {
         typed,
+        heard,
         session_dir,
         offset,
         deadline_ms: now.saturating_add(LESSON_WINDOW_MS),
@@ -476,6 +493,7 @@ async fn finish_lesson(lessons: &mut Vec<PendingLesson>, sent: &str, now: u64) {
         dismiss_preview(session_id).await;
     }
     let typed = live_typed(lessons, now);
+    let heard = live_heard(lessons, now);
     let pcm = concat_pcm(lessons);
     let mut decision = close_pending(lessons, sent, now);
     if !typed.is_empty() {
@@ -486,13 +504,22 @@ async fn finish_lesson(lessons: &mut Vec<PendingLesson>, sent: &str, now: u64) {
         let judge = judge_lesson(&typed, sent).await;
         apply_judge(&mut decision, judge, heavy);
     }
+    omit_reverted_pairs(&mut decision, &heard, &typed, sent);
     let path = crate::learning::learning_file_path();
     let keep_audio = decision.keep_audio;
     let pairs = clip_pairs(&decision);
+    let heard_for_write = heard.clone();
     let typed_for_write = typed.clone();
     let sent_for_write = sent.to_string();
     let wrote = tokio::task::spawn_blocking(move || {
-        write_lesson_at(&path, &decision, now, &typed_for_write, &sent_for_write)
+        write_lesson_at(
+            &path,
+            &mut decision,
+            now,
+            &heard_for_write,
+            &typed_for_write,
+            &sent_for_write,
+        )
     })
     .await;
     match wrote {
@@ -964,16 +991,19 @@ fn cap_corrections(corrections: &mut Vec<Value>) {
 
 fn write_lesson_at(
     path: &Path,
-    decision: &LessonDecision,
+    decision: &mut LessonDecision,
     now_ms: u64,
+    heard: &str,
     typed: &str,
     sent: &str,
 ) -> std::io::Result<()> {
+    omit_reverted_pairs(decision, heard, typed, sent);
     let merging = !decision.patterns.is_empty()
         || !decision.custom_words.is_empty()
         || !decision.quarantined.is_empty();
     let kept = kept_original_contexts(typed, sent);
-    if !merging && kept.is_empty() {
+    let reverted = reverted_applied(heard, typed, sent);
+    if !merging && kept.is_empty() && reverted.is_empty() {
         return Ok(());
     }
     let _lock = acquire_lock(path)?;
@@ -1001,6 +1031,11 @@ fn write_lesson_at(
     }
     for (original, prev, next) in &kept {
         if reject_contextual(&mut current, original, prev, next) {
+            changed = true;
+        }
+    }
+    for revert in &reverted {
+        if reject_contextual(&mut current, &revert.heard, &revert.prev, &revert.next) {
             changed = true;
         }
     }
@@ -1773,6 +1808,7 @@ mod tests {
         let mut lessons = vec![
             PendingLesson {
                 typed: "Grock".into(),
+                heard: String::new(),
                 session_dir: PathBuf::new(),
                 offset: 0,
                 deadline_ms: 10,
@@ -1781,6 +1817,7 @@ mod tests {
             },
             PendingLesson {
                 typed: "hello".into(),
+                heard: String::new(),
                 session_dir: PathBuf::new(),
                 offset: 0,
                 deadline_ms: 10,
@@ -1812,6 +1849,7 @@ mod tests {
     fn expired_lesson_teaches_nothing() {
         let mut lessons = vec![PendingLesson {
             typed: "Grock".into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 5,
@@ -1875,20 +1913,21 @@ mod tests {
         .unwrap();
         let mut lessons = vec![PendingLesson {
             typed: "Grock ab".into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
             session_id: 0,
         }];
-        let decision = close_pending(&mut lessons, "Grok xy", 0);
+        let mut decision = close_pending(&mut lessons, "Grok xy", 0);
         assert!(decision
             .patterns
             .iter()
             .any(|pattern| pattern.surface == "Grok"));
         assert!(!decision.quarantined.is_empty());
-        write_lesson_at(&path, &decision, 5, "Grock ab", "Grok xy").unwrap();
-        write_lesson_at(&path, &decision, 9, "Grock ab", "Grok xy").unwrap();
+        write_lesson_at(&path, &mut decision, 5, "", "Grock ab", "Grok xy").unwrap();
+        write_lesson_at(&path, &mut decision, 9, "", "Grock ab", "Grok xy").unwrap();
         let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["extra"], 1);
         let corrections = value["corrections"].as_array().unwrap();
@@ -1933,7 +1972,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `sand` and `send` are known. `grock` is not. Drop clears the override.
+    /// `sand`, `send`, `was`, `were`, and `i` are known. `grock` is not.
+    /// Drop clears the override. Same path as the learning tests; the list is cached.
     struct SandSendWords {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
@@ -1943,7 +1983,7 @@ mod tests {
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let path = std::env::temp_dir().join("whisper-overlay-dictation-word-list.txt");
-            fs::write(&path, "sand\nsend\n").expect("dictation word list");
+            fs::write(&path, "sand\nsend\nwas\nwere\ni\n").expect("dictation word list");
             std::env::set_var("DICTATION_WORD_LIST", &path);
             Self { _lock: lock }
         }
@@ -1966,14 +2006,15 @@ mod tests {
         let path = dir.join("learning-data.json");
         let mut lessons = vec![PendingLesson {
             typed: typed.into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
             session_id: 0,
         }];
-        let decision = close_pending(&mut lessons, sent, 1);
-        write_lesson_at(&path, &decision, 5, typed, sent).unwrap();
+        let mut decision = close_pending(&mut lessons, sent, 1);
+        write_lesson_at(&path, &mut decision, 5, "", typed, sent).unwrap();
         let value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         (dir, value)
     }
@@ -2063,14 +2104,15 @@ mod tests {
         let sent = "the sand.";
         let mut lessons = vec![PendingLesson {
             typed: typed.into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
             session_id: 0,
         }];
-        let decision = close_pending(&mut lessons, sent, 1);
-        write_lesson_at(&path, &decision, 5, typed, sent).unwrap();
+        let mut decision = close_pending(&mut lessons, sent, 1);
+        write_lesson_at(&path, &mut decision, 5, "", typed, sent).unwrap();
         let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let corrections = value["corrections"].as_array().unwrap();
         assert_eq!(corrections.len(), 2);
@@ -2097,27 +2139,125 @@ mod tests {
     }
 
     #[test]
-    fn identical_and_empty_pairs_are_not_stored() {
-        let mut plain = vec![PendingLesson {
-            typed: "working".into(),
+    fn reverted_sand_clears_the_applied_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-lesson-reverted-sand-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learning-data.json");
+        fs::write(
+            &path,
+            r#"{
+  "corrections": [
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "contextual",
+      "surroundingContext": {"prev": "the", "next": ""}
+    },
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "contextual",
+      "surroundingContext": {"prev": "some", "next": "on"}
+    },
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "global"
+    }
+  ],
+  "patterns": {"grock": "Grok"},
+  "quarantine": [],
+  "customWords": []
+}"#,
+        )
+        .unwrap();
+        let heard = "prior to the sand.";
+        let typed = "prior to the send.";
+        let sent = "prior to the sand.";
+        let mut lessons = vec![PendingLesson {
+            typed: typed.into(),
+            heard: heard.into(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
             session_id: 0,
         }];
-        let plain = close_pending(&mut plain, "working", 0);
+        let mut decision = close_pending(&mut lessons, sent, 1);
+        assert!(
+            decision.patterns.iter().all(|pattern| {
+                !(pattern.key.eq_ignore_ascii_case("send")
+                    && pattern.surface.eq_ignore_ascii_case("sand"))
+            }),
+            "a reverted token is not stored as the reverse pair"
+        );
+        write_lesson_at(&path, &mut decision, 5, heard, typed, sent).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let corrections = value["corrections"].as_array().unwrap();
+        assert_eq!(corrections.len(), 2);
+        assert!(
+            corrections.iter().all(|correction| {
+                !(correction["scope"] == "contextual"
+                    && correction["original"] == "sand"
+                    && correction["surroundingContext"]["prev"] == "the"
+                    && correction["surroundingContext"]["next"] == "")
+            }),
+            "reverting sand drops the contextual row that rewrote it"
+        );
+        assert!(corrections.iter().any(|correction| {
+            correction["scope"] == "contextual"
+                && correction["original"] == "sand"
+                && correction["surroundingContext"]["prev"] == "some"
+                && correction["surroundingContext"]["next"] == "on"
+        }));
+        assert!(corrections.iter().any(|correction| {
+            correction["scope"] == "global" && correction["original"] == "sand"
+        }));
+        assert!(corrections.iter().all(|correction| {
+            !(correction["original"] == "send"
+                && (correction["preferred"] == "sand" || correction["surface"] == "sand"))
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_and_empty_pairs_are_not_stored() {
+        let mut plain = vec![PendingLesson {
+            typed: "working".into(),
+            heard: String::new(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        let mut plain = close_pending(&mut plain, "working", 0);
         assert!(plain.patterns.is_empty());
 
         let mut punctuated = vec![PendingLesson {
             typed: "working.".into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
             pcm: Vec::new(),
             session_id: 0,
         }];
-        let punctuated = close_pending(&mut punctuated, "working", 0);
+        let mut punctuated = close_pending(&mut punctuated, "working", 0);
         assert!(
             punctuated.patterns.iter().all(|pattern| {
                 !(pattern.key.eq_ignore_ascii_case("working")
@@ -2157,9 +2297,17 @@ mod tests {
             r#"{"corrections":[],"patterns":{},"quarantine":[],"customWords":[]}"#,
         )
         .unwrap();
-        write_lesson_at(&path, &plain, 4, "working", "working").unwrap();
-        write_lesson_at(&path, &punctuated, 5, "working.", "working").unwrap();
-        write_lesson_at(&path, &decision, 6, "qqqq qqqw qqqe", "zzzz zzzx zzzc").unwrap();
+        write_lesson_at(&path, &mut plain, 4, "", "working", "working").unwrap();
+        write_lesson_at(&path, &mut punctuated, 5, "", "working.", "working").unwrap();
+        write_lesson_at(
+            &path,
+            &mut decision,
+            6,
+            "",
+            "qqqq qqqw qqqe",
+            "zzzz zzzx zzzc",
+        )
+        .unwrap();
         let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let corrections = value["corrections"].as_array().unwrap();
         assert!(corrections.iter().all(|correction| {
@@ -2194,6 +2342,7 @@ mod tests {
         });
         let mut lessons = vec![PendingLesson {
             typed: "Grock".into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
@@ -2240,6 +2389,7 @@ mod tests {
         });
         let mut lessons = vec![PendingLesson {
             typed: "Grock".into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
@@ -2331,6 +2481,7 @@ mod tests {
     fn heavy_rewrite(typed: &str, sent: &str) -> LessonDecision {
         let mut lessons = vec![PendingLesson {
             typed: typed.into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,
@@ -2541,6 +2692,7 @@ mod tests {
     fn capitalization_pair_keeps_its_type_on_disk() {
         let mut lessons = vec![PendingLesson {
             typed: "Grock ship it".into(),
+            heard: String::new(),
             session_dir: PathBuf::new(),
             offset: 0,
             deadline_ms: 10,

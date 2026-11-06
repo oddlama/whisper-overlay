@@ -1346,6 +1346,7 @@ fn take_preview(session_id: u64) -> bool {
 
 /// Words named on the HUD when `surface_for_token` changes one typed token.
 /// `prev` is that token's previous neighbor. Empty means that side is absent.
+#[derive(Clone)]
 struct ReplacementNotice {
     original: String,
     surface: String,
@@ -1365,6 +1366,18 @@ fn notice_line(grammar: Option<&str>, replacement: Option<ReplacementNotice>) ->
             Some(format!("{} {replacement}", closed_sentence(grammar)))
         }
     }
+}
+
+/// Banner before the judge. A replacement does not wait for a grammar sentence.
+/// `None` when both sides are empty, so the caller waits for the judge.
+fn immediate_notice(
+    deterministic: Option<&str>,
+    replacement: Option<&ReplacementNotice>,
+) -> Option<String> {
+    if deterministic.is_none() && replacement.is_none() {
+        return None;
+    }
+    notice_line(deterministic, replacement.cloned())
 }
 
 fn closed_sentence(grammar: &str) -> String {
@@ -1480,17 +1493,29 @@ fn neighbor_core<'a>(cores: &[Option<&'a str>], index: usize, step: isize) -> Op
 
 /// The typed line is in the terminal and has not been sent. Grammar comes from
 /// that line. The replacement is named from the heard line, before it was replaced.
+/// A known replacement is shown before the judge. A later grammar sentence starts
+/// a new hold. A deterministic finding does not wait for the judge.
 async fn preview_grammar(session_id: u64, typed: String, heard: String) {
     let replacement = first_replacement(&heard);
-    if let Some(message) = sent_line_finding(&typed, &[]) {
-        show_notice(session_id, Some(&message), replacement).await;
+    let deterministic = sent_line_finding(&typed, &[]);
+    if let Some(message) = immediate_notice(deterministic.as_deref(), replacement.as_ref()) {
+        show_for_reading(session_id, message).await;
+        if deterministic.is_some() {
+            return;
+        }
+    }
+    if !preview_is_open(session_id) {
         return;
     }
     let judge = judge_lesson(&typed, &typed).await;
     if !preview_is_open(session_id) {
         return;
     }
-    let grammar = sent_line_finding(&typed, &judge.grammar);
+    let grammar =
+        sent_line_finding(&typed, &judge.grammar).filter(|message| !message.trim().is_empty());
+    if replacement.is_some() && grammar.is_none() {
+        return;
+    }
     show_notice(session_id, grammar.as_deref(), replacement).await;
 }
 
@@ -1685,6 +1710,24 @@ mod tests {
         .expect("short replacement line");
         assert_eq!(line, "sand → send, after \"the\"");
         assert_eq!(reading_hold_ms(&line), READING_HOLD_MIN_MS);
+    }
+
+    #[test]
+    fn replacement_notice_does_not_wait_for_grammar() {
+        let replacement = ReplacementNotice {
+            original: "sand".into(),
+            surface: "send".into(),
+            prev: "the".into(),
+        };
+        assert_eq!(
+            notice_line(None, Some(replacement.clone())).as_deref(),
+            Some("sand → send, after \"the\"")
+        );
+        assert_eq!(
+            immediate_notice(None, Some(&replacement)).as_deref(),
+            Some("sand → send, after \"the\"")
+        );
+        assert!(immediate_notice(None, None).is_none());
     }
 
     #[test]

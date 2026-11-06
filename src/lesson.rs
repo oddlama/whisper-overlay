@@ -1,9 +1,9 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -36,6 +36,13 @@ static CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// How long a typed line waits for the next Grok user record.
 const LESSON_WINDOW_MS: u64 = 10 * 60 * 1000;
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
+/// Words per minute used to time the grammar notice. A longer notice stays up longer.
+const READING_WPM: u64 = 200;
+const READING_HOLD_MIN_MS: u64 = 2_500;
+const READING_HOLD_MAX_MS: u64 = 20_000;
+
+/// Sessions whose dictated line is in the terminal and has not been sent yet.
+static PREVIEW_OPEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub(crate) struct PendingLesson {
     pub(crate) typed: String,
@@ -374,13 +381,19 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
         Some(id) => take_flushed_audio(id),
         None => Vec::new(),
     };
+    mark_preview_open(payload.session_id);
+    let session_id = payload.session_id;
+    let preview_text = typed.clone();
     lessons.push(PendingLesson {
         typed,
         session_dir,
         offset,
         deadline_ms: now.saturating_add(LESSON_WINDOW_MS),
         pcm,
-        session_id: payload.session_id,
+        session_id,
+    });
+    crate::runtime().spawn(async move {
+        preview_grammar(session_id, preview_text).await;
     });
 }
 
@@ -397,6 +410,9 @@ async fn poll_lessons(lessons: &mut Vec<PendingLesson>) {
     }
     *lessons = kept;
     if !expired.is_empty() {
+        for lesson in &expired {
+            dismiss_preview(lesson.session_id).await;
+        }
         let _ = close_pending(&mut expired, "", now);
     }
     if lessons.is_empty() {
@@ -445,23 +461,22 @@ async fn poll_lessons(lessons: &mut Vec<PendingLesson>) {
 }
 
 async fn finish_lesson(lessons: &mut Vec<PendingLesson>, sent: &str, now: u64) {
-    let session_id = lessons
-        .iter()
-        .map(|lesson| lesson.session_id)
-        .max()
-        .unwrap_or(0);
+    let session_ids: Vec<u64> = lessons.iter().map(|lesson| lesson.session_id).collect();
+    for session_id in session_ids {
+        // The line has been sent. A judge result that is still in flight must not
+        // raise the notice after Enter, and one already showing should come down.
+        dismiss_preview(session_id).await;
+    }
     let typed = live_typed(lessons, now);
     let pcm = concat_pcm(lessons);
     let mut decision = close_pending(lessons, sent, now);
     if !typed.is_empty() {
         // The aligner's flag, before `apply_judge` can add pairs.
         // An unchanged line is not heavy: `keep_audio` is also false then.
+        // Grammar for the HUD was already shown from the typed line, before send.
         let heavy = decision.heavy;
         let judge = judge_lesson(&typed, sent).await;
         apply_judge(&mut decision, judge, heavy);
-        if let Some(message) = sent_line_finding(sent, &decision.grammar) {
-            publish_grammar(session_id, &message).await;
-        }
     }
     let path = crate::learning::learning_file_path();
     let keep_audio = decision.keep_audio;
@@ -1111,6 +1126,77 @@ fn save_clip(typed: &str, sent: &str, pairs: &[Value], pcm: &[u8]) {
     prune_hearing_dir(&dir, HEARING_CLIP_CAP);
 }
 
+/// How long the grammar notice stays up. `READING_WPM` is the reading speed.
+/// A longer notice is given more time, inside a floor and a ceiling.
+fn reading_hold_ms(message: &str) -> u64 {
+    let words = message.split_whitespace().count().max(1) as u64;
+    let ms = words.saturating_mul(60_000) / READING_WPM;
+    ms.clamp(READING_HOLD_MIN_MS, READING_HOLD_MAX_MS)
+}
+
+fn mark_preview_open(session_id: u64) {
+    PREVIEW_OPEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(session_id);
+}
+
+fn preview_is_open(session_id: u64) -> bool {
+    PREVIEW_OPEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&session_id)
+}
+
+fn take_preview(session_id: u64) -> bool {
+    PREVIEW_OPEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&session_id)
+}
+
+/// The dictated line is in the terminal and has not been sent. Show the first
+/// grammar problem now, then leave it up long enough to read.
+async fn preview_grammar(session_id: u64, typed: String) {
+    if let Some(message) = sent_line_finding(&typed, &[]) {
+        show_for_reading(session_id, message).await;
+        return;
+    }
+    let judge = judge_lesson(&typed, &typed).await;
+    if !preview_is_open(session_id) {
+        return;
+    }
+    if let Some(message) = sent_line_finding(&typed, &judge.grammar) {
+        show_for_reading(session_id, message).await;
+    }
+}
+
+async fn show_for_reading(session_id: u64, message: String) {
+    if !preview_is_open(session_id) {
+        return;
+    }
+    publish_grammar(session_id, &message).await;
+    tokio::time::sleep(Duration::from_millis(reading_hold_ms(&message))).await;
+    hide_grammar(session_id).await;
+}
+
+async fn dismiss_preview(session_id: u64) {
+    if take_preview(session_id) {
+        hide_grammar(session_id).await;
+    }
+}
+
+async fn hide_grammar(session_id: u64) {
+    let sender = STATUS_UI
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(sender) = sender else {
+        return;
+    };
+    let _ = sender.send(UiAction::HideWindow(Some(session_id))).await;
+}
+
 async fn publish_grammar(session_id: u64, message: &str) {
     let sender = STATUS_UI
         .lock()
@@ -1178,6 +1264,26 @@ async fn request_judge(user: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_hold_grows_with_length_and_stays_bounded() {
+        let brief = reading_hold_ms("Fix this.");
+        assert_eq!(brief, READING_HOLD_MIN_MS);
+        let words = 40u64;
+        let notice = "word ".repeat(words as usize);
+        assert_eq!(reading_hold_ms(notice.trim()), words * 60_000 / READING_WPM);
+        let huge = "word ".repeat(500);
+        assert_eq!(reading_hold_ms(huge.trim()), READING_HOLD_MAX_MS);
+    }
+
+    #[test]
+    fn a_sent_line_drops_a_grammar_notice_that_has_not_appeared_yet() {
+        let session_id = 900_001;
+        mark_preview_open(session_id);
+        assert!(preview_is_open(session_id));
+        assert!(take_preview(session_id));
+        assert!(!preview_is_open(session_id));
+    }
 
     #[test]
     fn two_dictations_join_before_one_user_record() {

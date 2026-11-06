@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 
@@ -290,8 +290,82 @@ fn global_surface(token: &str, file: &LearningFile) -> Option<String> {
             best = Some((rank.0, rank.1, surface));
         }
     }
-    best.map(|(_, _, surface)| surface)
-        .or_else(|| unquarantined_pattern(token, file))
+    let surface = best
+        .map(|(_, _, surface)| surface)
+        .or_else(|| unquarantined_pattern(token, file))?;
+    // A pair of dictionary words is not a new global spelling.
+    if both_known_words(token, &surface, known_words()) {
+        return None;
+    }
+    Some(surface)
+}
+
+const SYSTEM_WORD_LIST: &str = "/usr/share/dict/words";
+const FREQUENCY_WORD_LIST: &str = "/mnt/FastStorage/SynologyDrive/DesignWork/Portfolio/Github/Logseq_Plugins/StrataCorrect/src/data/frequency_dictionary_en.txt";
+
+/// True only when both letter cores are in `words`.
+pub(crate) fn both_known_words(original: &str, preferred: &str, words: &HashSet<String>) -> bool {
+    match (lower_letter_core(original), lower_letter_core(preferred)) {
+        (Some(original), Some(preferred)) => {
+            words.contains(&original) && words.contains(&preferred)
+        }
+        _ => false,
+    }
+}
+
+fn lower_letter_core(token: &str) -> Option<String> {
+    letter_core(token).map(|core| core.to_ascii_lowercase())
+}
+
+/// `DICTATION_WORD_LIST` while that file exists; otherwise the system
+/// dictionary, then the frequency list. Each list is read once. No file
+/// means no word is known, so global replacements stay.
+pub(crate) fn known_words() -> &'static HashSet<String> {
+    if let Some(path) = dictation_word_list_override() {
+        static OVERRIDE: OnceLock<HashSet<String>> = OnceLock::new();
+        return OVERRIDE.get_or_init(|| read_word_list(&path));
+    }
+    static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
+    WORDS.get_or_init(|| read_word_list_path(default_word_list()))
+}
+
+fn dictation_word_list_override() -> Option<PathBuf> {
+    let path = std::env::var("DICTATION_WORD_LIST").ok()?;
+    if path.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(path);
+    path.is_file().then_some(path)
+}
+
+fn default_word_list() -> Option<PathBuf> {
+    [SYSTEM_WORD_LIST, FREQUENCY_WORD_LIST]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+fn read_word_list_path(path: Option<PathBuf>) -> HashSet<String> {
+    match path {
+        Some(path) => read_word_list(&path),
+        None => HashSet::new(),
+    }
+}
+
+fn read_word_list(path: &Path) -> HashSet<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let mut words = HashSet::new();
+    for line in text.lines() {
+        let Some(field) = line.split_whitespace().next() else {
+            continue;
+        };
+        if !field.is_empty() {
+            words.insert(field.to_ascii_lowercase());
+        }
+    }
+    words
 }
 
 /// Surface, then the pattern map, then `preferred`. A rejected string is skipped
@@ -475,12 +549,13 @@ fn surrounding_matches(
 }
 
 fn side_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
-    let Some(expected) = expected.map(str::trim).filter(|side| !side.is_empty()) else {
-        return true;
-    };
-    actual
-        .map(str::trim)
-        .is_some_and(|side| side.eq_ignore_ascii_case(expected))
+    let expected = expected.map(str::trim).unwrap_or("");
+    let actual = actual.map(str::trim).unwrap_or("");
+    // An empty expected side is a missing neighbor, not a wildcard.
+    if expected.is_empty() {
+        return actual.is_empty();
+    }
+    actual.eq_ignore_ascii_case(expected)
 }
 
 const MIN_TOKEN_LEN: usize = 3;
@@ -1301,5 +1376,73 @@ mod tests {
                 && entry.kind == "capitalization"
                 && entry.key == "capitalization|i=>i"
         }));
+    }
+
+    /// `sand` and `send` are known. `grock` is not. Cleared before the process continues.
+    fn with_dictation_word_list(body: impl FnOnce()) {
+        use std::sync::Mutex;
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().expect("dictation word list lock");
+        let path = std::env::temp_dir().join("whisper-overlay-dictation-word-list.txt");
+        std::fs::write(&path, "sand\nsend\n").expect("dictation word list");
+        std::env::set_var("DICTATION_WORD_LIST", &path);
+        body();
+        std::env::remove_var("DICTATION_WORD_LIST");
+    }
+
+    fn sand_send_file() -> LearningFile {
+        let mut patterns = BTreeMap::new();
+        patterns.insert("sand".into(), "send".into());
+        LearningFile {
+            corrections: vec![Correction {
+                original: "sand".into(),
+                preferred: "send".into(),
+                surface: Some("send".into()),
+                kind: "spelling".into(),
+                scope: "contextual".into(),
+                surrounding_context: Some(Surrounding {
+                    prev: Some("the".into()),
+                    next: Some(String::new()),
+                }),
+                ..Correction::default()
+            }],
+            patterns,
+            ..LearningFile::default()
+        }
+    }
+
+    #[test]
+    fn known_word_pair_does_not_replace_without_neighbors() {
+        with_dictation_word_list(|| {
+            let file = sand_send_file();
+            assert_eq!(
+                surface_for_token("sand", Some("on"), Some("the"), &file).as_deref(),
+                None
+            );
+            assert_eq!(
+                surface_for_token("sand", Some("the"), None, &file).as_deref(),
+                Some("send")
+            );
+            assert_eq!(
+                surface_for_token("sand", Some("the"), Some("on"), &file).as_deref(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn unknown_word_stays_global() {
+        with_dictation_word_list(|| {
+            let mut patterns = BTreeMap::new();
+            patterns.insert("grock".into(), "Grok".into());
+            let file = LearningFile {
+                patterns,
+                ..LearningFile::default()
+            };
+            assert_eq!(
+                surface_for_token("Grock", None, None, &file).as_deref(),
+                Some("Grok")
+            );
+        });
     }
 }

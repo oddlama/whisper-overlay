@@ -20,8 +20,15 @@ use crate::learning::{
 const HEARING_CLIP_CAP: usize = 200;
 const JUDGE_SYSTEM: &str = r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line."#;
 
-/// Flushes happen before the typed line opens a lesson. Each buffer waits for that lesson.
-static FLUSHED_AUDIO: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+/// One flushed capture, kept until the utterance that produced it opens a lesson or is dropped.
+struct HeldClip {
+    id: u64,
+    pcm: Vec<u8>,
+    claimed: bool,
+}
+
+static NEXT_UTTERANCE: AtomicU64 = AtomicU64::new(1);
+static FLUSHED_AUDIO: Mutex<VecDeque<HeldClip>> = Mutex::new(VecDeque::new());
 static STATUS_UI: Mutex<Option<mpsc::Sender<UiAction>>> = Mutex::new(None);
 static CLIP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -145,8 +152,17 @@ pub(crate) fn snapshot_pcm(chunk: &[u8], utterance: &mut Vec<u8>) {
     utterance.extend_from_slice(chunk);
 }
 
-/// Park a finished utterance until the next lesson is opened.
-pub(crate) fn offer_flushed_audio(pcm: Vec<u8>) {
+/// Copy the untaken tail onto `utterance` and empty `pending`.
+/// The returned bytes are that tail; the socket still has to send them.
+pub(crate) fn take_residual(pending: &mut Vec<u8>, utterance: &mut Vec<u8>) -> Vec<u8> {
+    let residual = std::mem::take(pending);
+    snapshot_pcm(&residual, utterance);
+    residual
+}
+
+/// Park this flush under a new id. Only that utterance may take or drop it.
+pub(crate) fn offer_flushed_audio(pcm: Vec<u8>) -> u64 {
+    let id = NEXT_UTTERANCE.fetch_add(1, Ordering::Relaxed);
     let mut queue = FLUSHED_AUDIO
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -154,23 +170,47 @@ pub(crate) fn offer_flushed_audio(pcm: Vec<u8>) {
     while queue.len() >= CAP {
         queue.pop_front();
     }
-    queue.push_back(pcm);
+    queue.push_back(HeldClip {
+        id,
+        pcm,
+        claimed: false,
+    });
+    id
 }
 
-fn take_flushed_audio() -> Vec<u8> {
-    FLUSHED_AUDIO
+/// Oldest flush that no transcript has claimed yet.
+pub(crate) fn claim_flushed_audio() -> Option<u64> {
+    let mut queue = FLUSHED_AUDIO
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pop_front()
-        .unwrap_or_default()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let clip = queue.iter_mut().find(|clip| !clip.claimed)?;
+    clip.claimed = true;
+    Some(clip.id)
 }
 
-/// Voice Notes and a failed type never open a lesson. Drop the newest unclaimed buffer.
-pub(crate) fn discard_flushed_audio() {
-    let _ = FLUSHED_AUDIO
+fn take_flushed_audio(id: u64) -> Vec<u8> {
+    let mut queue = FLUSHED_AUDIO
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pop_back();
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(index) = queue.iter().position(|clip| clip.id == id) else {
+        return Vec::new();
+    };
+    queue.remove(index).map(|clip| clip.pcm).unwrap_or_default()
+}
+
+/// This utterance will not open a lesson. Drop its clip and no other.
+pub(crate) fn discard_flushed_audio(id: u64) {
+    let mut queue = FLUSHED_AUDIO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(index) = queue.iter().position(|clip| clip.id == id) {
+        queue.remove(index);
+    }
+}
+
+pub(crate) struct ObservedDictation {
+    text: String,
+    utterance_id: Option<u64>,
 }
 
 pub(crate) fn register_status_ui(sender: mpsc::Sender<UiAction>) {
@@ -180,17 +220,31 @@ pub(crate) fn register_status_ui(sender: mpsc::Sender<UiAction>) {
 }
 
 /// Spawned from `spawn_virtual_keyboard` after `type_text` returns. Not awaited.
-pub(crate) fn spawn_lesson_watcher() -> UnboundedSender<String> {
+pub(crate) fn spawn_lesson_watcher() -> UnboundedSender<ObservedDictation> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     crate::runtime().spawn(watch_lessons(rx));
     tx
 }
 
-pub(crate) fn observe_typed(tx: &UnboundedSender<String>, payload: &str) {
+pub(crate) fn observe_typed(
+    tx: &UnboundedSender<ObservedDictation>,
+    payload: &str,
+    utterance_id: Option<u64>,
+) {
     if payload.is_empty() {
+        if let Some(id) = utterance_id {
+            discard_flushed_audio(id);
+        }
         return;
     }
-    if tx.send(payload.to_string()).is_err() {
+    let note = ObservedDictation {
+        text: payload.to_string(),
+        utterance_id,
+    };
+    if tx.send(note).is_err() {
+        if let Some(id) = utterance_id {
+            discard_flushed_audio(id);
+        }
         eprintln!("lesson watcher is gone; dictation was not queued");
     }
 }
@@ -250,7 +304,7 @@ fn lesson_text(payload: &str) -> String {
     payload.strip_suffix(' ').unwrap_or(payload).to_string()
 }
 
-async fn watch_lessons(mut rx: UnboundedReceiver<String>) {
+async fn watch_lessons(mut rx: UnboundedReceiver<ObservedDictation>) {
     let mut lessons = Vec::new();
     while let Some(payload) = rx.recv().await {
         push_lesson(&mut lessons, payload).await;
@@ -279,9 +333,16 @@ async fn watch_lessons(mut rx: UnboundedReceiver<String>) {
     }
 }
 
-async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: String) {
-    let typed = lesson_text(&payload);
+fn drop_unopened(utterance_id: Option<u64>) {
+    if let Some(id) = utterance_id {
+        discard_flushed_audio(id);
+    }
+}
+
+async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictation) {
+    let typed = lesson_text(&payload.text);
     if typed.is_empty() {
+        drop_unopened(payload.utterance_id);
         return;
     }
     let now = wall_ms();
@@ -297,14 +358,19 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: String) {
     .flatten();
     let Some((session_dir, offset)) = found else {
         eprintln!("no Grok session to learn from; dropping dictation");
+        drop_unopened(payload.utterance_id);
         return;
+    };
+    let pcm = match payload.utterance_id {
+        Some(id) => take_flushed_audio(id),
+        None => Vec::new(),
     };
     lessons.push(PendingLesson {
         typed,
         session_dir,
         offset,
         deadline_ms: now.saturating_add(LESSON_WINDOW_MS),
-        pcm: take_flushed_audio(),
+        pcm,
     });
 }
 
@@ -1272,6 +1338,27 @@ mod tests {
             .unwrap();
         assert_eq!(grammar["type"], "grammar");
         assert_eq!(grammar["preferred"], "were");
+    }
+
+    #[test]
+    fn discarded_clip_does_not_attach_to_a_later_utterance() {
+        let first = offer_flushed_audio(vec![1, 0]);
+        let second = offer_flushed_audio(vec![2, 0]);
+        assert_eq!(claim_flushed_audio(), Some(first));
+        assert_eq!(claim_flushed_audio(), Some(second));
+        discard_flushed_audio(first);
+        assert!(take_flushed_audio(first).is_empty());
+        assert_eq!(take_flushed_audio(second), vec![2, 0]);
+    }
+
+    #[test]
+    fn take_residual_clears_the_capture_tail() {
+        let mut pending = vec![1, 0, 2, 0];
+        let mut utterance = vec![9, 9];
+        let residual = take_residual(&mut pending, &mut utterance);
+        assert!(pending.is_empty());
+        assert_eq!(utterance, vec![9, 9, 1, 0, 2, 0]);
+        assert_eq!(residual, vec![1, 0, 2, 0]);
     }
 
     #[test]

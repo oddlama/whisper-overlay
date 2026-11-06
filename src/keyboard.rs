@@ -349,18 +349,19 @@ async fn refine_text_with_llm(raw_text: &str) -> String {
 use crate::app::UiAction;
 
 pub fn spawn_virtual_keyboard(
-    mut virtual_keyboard_receiver: mpsc::Receiver<(u64, String)>,
+    mut virtual_keyboard_receiver: mpsc::Receiver<(u64, Option<u64>, String)>,
     ui_sender: mpsc::Sender<UiAction>,
 ) -> Result<()> {
     runtime().spawn(async move {
         // Created on the first non-Voice-Notes type, after `type_text` returns.
         let mut lesson_tx = None;
-        while let Some((session_id, line)) = virtual_keyboard_receiver.recv().await {
+        while let Some((session_id, utterance_id, line)) = virtual_keyboard_receiver.recv().await {
             // Strip newlines: upstream appends '\n' per utterance, which a
             // terminal or chat input treats as Enter.
             let text = line.replace('\n', " ");
             let text = text.trim();
             if text.is_empty() {
+                drop_utterance_audio(utterance_id);
                 continue;
             }
 
@@ -393,14 +394,16 @@ pub fn spawn_virtual_keyboard(
             let payload = prepare_payload(&refined_text, &[], submit);
 
             match aim {
-                Aim::Untargeted | Aim::Landed if payload.is_empty() => {}
+                Aim::Untargeted | Aim::Landed if payload.is_empty() => {
+                    drop_utterance_audio(utterance_id);
+                }
                 // Nothing was aimed at (no window focused at key-down): type
                 // where focus is, which is the pre-targeting behaviour.
                 Aim::Untargeted => {
-                    type_then_learn(&payload, submit, &mut lesson_tx);
+                    type_then_learn(&payload, submit, utterance_id, &mut lesson_tx);
                 }
                 Aim::Landed => {
-                    type_then_learn(&payload, submit, &mut lesson_tx);
+                    type_then_learn(&payload, submit, utterance_id, &mut lesson_tx);
                     // ydotool exits once it has written to uinput, not once the
                     // compositor has delivered the keys. Handing focus back
                     // immediately drops the tail of a long dictation into the
@@ -422,6 +425,7 @@ pub fn spawn_virtual_keyboard(
                     eprintln!("could not reach the target window; text left on the clipboard");
                     copy_to_clipboard(&refined_text);
                     notify_clipboard_fallback(&refined_text);
+                    drop_utterance_audio(utterance_id);
                 }
             }
 
@@ -673,25 +677,33 @@ fn state_dir() -> PathBuf {
 
 /// Type, then either submit Voice Notes or queue a lesson. The watcher is
 /// spawned here and not awaited, so typing does not wait on the transcript.
+fn drop_utterance_audio(utterance_id: Option<u64>) {
+    if let Some(id) = utterance_id {
+        crate::lesson::discard_flushed_audio(id);
+    }
+}
+
 fn type_then_learn(
     payload: &str,
     submit: bool,
-    lesson_tx: &mut Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    utterance_id: Option<u64>,
+    lesson_tx: &mut Option<tokio::sync::mpsc::UnboundedSender<crate::lesson::ObservedDictation>>,
 ) {
     if !type_text(payload) {
-        crate::lesson::discard_flushed_audio();
+        drop_utterance_audio(utterance_id);
         return;
     }
     if submit {
         press_enter();
-        crate::lesson::discard_flushed_audio();
+        drop_utterance_audio(utterance_id);
         return;
     }
     if !crate::lesson::should_open_lesson(submit) {
+        drop_utterance_audio(utterance_id);
         return;
     }
     let tx = lesson_tx.get_or_insert_with(crate::lesson::spawn_lesson_watcher);
-    crate::lesson::observe_typed(tx, payload);
+    crate::lesson::observe_typed(tx, payload, utterance_id);
 }
 
 /// Types the refined text into whatever window has focus.

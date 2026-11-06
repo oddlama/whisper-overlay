@@ -314,13 +314,22 @@ async fn handle_connection(
                             // Pause audio thread
                             *audio_active.lock().expect("Could not lock audio stop") = false;
                             if capture_audio {
-                                let pending = bytes
-                                    .lock()
-                                    .expect("Could not lock mutex to copy audio data");
-                                crate::lesson::snapshot_pcm(&pending, &mut utterance);
-                                drop(pending);
+                                let residual = {
+                                    let mut pending = bytes
+                                        .lock()
+                                        .expect("Could not lock mutex to copy audio data");
+                                    crate::lesson::take_residual(&mut pending, &mut utterance)
+                                };
                                 capture_audio = false;
                                 crate::lesson::offer_flushed_audio(std::mem::take(&mut utterance));
+                                if let Err(e) = send_audio_data(&mut socket_write, &residual).await {
+                                    eprintln!("could not write audio data to socket: {}", e);
+                                    ui_sender
+                                        .send(UiAction::Disconnected(Some(e.to_string())))
+                                        .await
+                                        .unwrap();
+                                    break;
+                                }
                             }
 
                             // Don't disconnect immediately, instead instruct the server to flush
@@ -595,6 +604,15 @@ fn build_ui(app: &Application, opts: Command) {
         while let Some(ui_action) = ui_receiver.recv().await {
             match ui_action {
                 UiAction::ModelResult(value) => {
+                    let terminal = value
+                        .get("kind")
+                        .and_then(|kind| kind.as_str())
+                        .is_some_and(|kind| kind == "result" || kind == "flush_done");
+                    let utterance_id = if terminal {
+                        crate::lesson::claim_flushed_audio()
+                    } else {
+                        None
+                    };
                     match serde_json::from_value::<ModelResult>(value) {
                         Ok(res) => {
                             let mut to_type = "".to_string();
@@ -684,13 +702,33 @@ fn build_ui(app: &Application, opts: Command) {
                                     }
                                     if !to_type.trim().is_empty() {
                                         typing_pending = true;
-                                        let _ = virtual_keyboard_sender.send((session_id, to_type)).await;
+                                        if virtual_keyboard_sender
+                                            .send((session_id, utterance_id, to_type))
+                                            .await
+                                            .is_err()
+                                        {
+                                            if let Some(id) = utterance_id {
+                                                crate::lesson::discard_flushed_audio(id);
+                                            }
+                                        }
+                                    } else if let Some(id) = utterance_id {
+                                        crate::lesson::discard_flushed_audio(id);
+                                    }
+                                }
+                                "flush_done" => {
+                                    if let Some(id) = utterance_id {
+                                        crate::lesson::discard_flushed_audio(id);
                                     }
                                 }
                                 _ => {}
                             }
                         }
-                        Err(e) => eprintln!("error: ignoring invalid model result data: {e}"),
+                        Err(e) => {
+                            if let Some(id) = utterance_id {
+                                crate::lesson::discard_flushed_audio(id);
+                            }
+                            eprintln!("error: ignoring invalid model result data: {e}");
+                        }
                     }
                 }
                 UiAction::HideWindow(id) => {

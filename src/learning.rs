@@ -681,6 +681,67 @@ pub(crate) fn decide_lesson(typed: &str, sent: &str, now_ms: u64) -> LessonDecis
     decision
 }
 
+/// Sent tokens whose letter core still matches the typed token. `prev` and
+/// `next` are that sent token's neighbor cores. A missing side is `""`.
+pub(crate) fn kept_original_contexts(typed: &str, sent: &str) -> Vec<(String, String, String)> {
+    let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
+    let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
+    let ops = align_tokens(&typed_tokens, &sent_tokens);
+    let mut sent_index = 0usize;
+    let mut kept = Vec::new();
+    for op in ops {
+        match op {
+            AlignOp::Same => {
+                push_kept_context(&mut kept, &sent_tokens, sent_index);
+                sent_index += 1;
+            }
+            AlignOp::Sub(original, preferred) => {
+                if letter_cores_equal(original, preferred) {
+                    push_kept_context(&mut kept, &sent_tokens, sent_index);
+                }
+                sent_index += 1;
+            }
+            AlignOp::Del => {}
+            AlignOp::Ins => sent_index += 1,
+        }
+    }
+    kept
+}
+
+fn push_kept_context(kept: &mut Vec<(String, String, String)>, tokens: &[&str], index: usize) {
+    if index >= tokens.len() {
+        return;
+    }
+    let Some(core) = letter_core(tokens[index]) else {
+        return;
+    };
+    kept.push((
+        core.to_ascii_lowercase(),
+        kept_neighbor(tokens, index, -1),
+        kept_neighbor(tokens, index, 1),
+    ));
+}
+
+fn kept_neighbor(tokens: &[&str], index: usize, step: isize) -> String {
+    let mut cursor = index as isize;
+    loop {
+        cursor += step;
+        if cursor < 0 || cursor >= tokens.len() as isize {
+            return String::new();
+        }
+        if let Some(core) = letter_core(tokens[cursor as usize]) {
+            return core.to_ascii_lowercase();
+        }
+    }
+}
+
+fn letter_cores_equal(left: &str, right: &str) -> bool {
+    match (letter_core(left), letter_core(right)) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    }
+}
+
 pub(crate) fn parse_judge(body: &str) -> JudgeReply {
     let Ok(parsed) = serde_json::from_str::<JudgeBody>(body) else {
         return JudgeReply {
@@ -825,8 +886,9 @@ fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairF
     if preferred.is_empty() {
         return PairFate::Quarantine("Correction cannot be empty");
     }
-    if normalize_token(original).is_empty() {
-        return PairFate::Quarantine("empty-normalized-token");
+    // No letter core: not a correction and not a quarantine row.
+    if !original.chars().any(|c| c.is_alphabetic()) {
+        return PairFate::Drop;
     }
     if let Some(reason) = punctuation_reason(preferred) {
         return PairFate::Quarantine(reason);
@@ -839,7 +901,7 @@ fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairF
     }
     let left = normalize_token(original);
     let right = normalize_token(preferred);
-    if left == right {
+    if left == right || letter_cores_equal(original, preferred) {
         return PairFate::Drop;
     }
     if left.chars().count() < MIN_TOKEN_LEN || right.chars().count() < MIN_TOKEN_LEN {

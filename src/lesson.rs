@@ -13,8 +13,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::app::UiAction;
 use crate::learning::{
-    apply_judge, correction_type_name, decide_lesson, parse_judge, sent_line_finding,
-    LessonDecision,
+    apply_judge, correction_type_name, decide_lesson, kept_original_contexts, parse_judge,
+    sent_line_finding, LessonDecision,
 };
 
 /// At most this many hearing clips. A clip is `stem.wav` plus `stem.json`, deleted together.
@@ -682,6 +682,9 @@ fn merge_decision_into(
             continue;
         }
         let correction_type = correction_type_name(&pattern.kind);
+        if skip_stored_pair(&correction_type, &original, &surface) {
+            continue;
+        }
         let contextual = known_spelling_context(&correction_type, &original, &preferred);
         let (scope, prev, next) = if contextual {
             let (prev, next) = swap_neighbors(typed, sent, &original, &preferred);
@@ -791,6 +794,9 @@ fn union_quarantine(root: &mut Map<String, Value>, decision: &LessonDecision) {
         return;
     };
     for entry in &decision.quarantined {
+        if !entry.original.chars().any(|c| c.is_alphabetic()) {
+            continue;
+        }
         let key = if entry.key.trim().is_empty() {
             format!(
                 "{}|{}=>{}",
@@ -957,10 +963,11 @@ fn write_lesson_at(
     typed: &str,
     sent: &str,
 ) -> std::io::Result<()> {
-    if decision.patterns.is_empty()
-        && decision.custom_words.is_empty()
-        && decision.quarantined.is_empty()
-    {
+    let merging = !decision.patterns.is_empty()
+        || !decision.custom_words.is_empty()
+        || !decision.quarantined.is_empty();
+    let kept = kept_original_contexts(typed, sent);
+    if !merging && kept.is_empty() {
         return Ok(());
     }
     let _lock = acquire_lock(path)?;
@@ -972,14 +979,70 @@ fn write_lesson_at(
         );
         return Ok(());
     }
-    if !merge_decision_into(&mut current, decision, now_ms, typed, sent) {
-        eprintln!(
-            "learning file {} is not mergeable; not overwriting",
-            path.display()
-        );
-        return Ok(());
+    if current.is_null() {
+        current = Value::Object(Map::new());
     }
-    write_atomically(path, &current)
+    let mut changed = false;
+    if merging {
+        if !merge_decision_into(&mut current, decision, now_ms, typed, sent) {
+            eprintln!(
+                "learning file {} is not mergeable; not overwriting",
+                path.display()
+            );
+            return Ok(());
+        }
+        changed = true;
+    }
+    for (original, prev, next) in &kept {
+        if reject_contextual(&mut current, original, prev, next) {
+            changed = true;
+        }
+    }
+    if changed {
+        write_atomically(path, &current)?;
+    }
+    Ok(())
+}
+
+/// Remove one contextual correction with this original and these neighbors.
+/// A different neighbor or a global row stays.
+fn reject_contextual(file: &mut Value, original: &str, prev: &str, next: &str) -> bool {
+    let Some(corrections) = file
+        .get_mut("corrections")
+        .and_then(|value| value.as_array_mut())
+    else {
+        return false;
+    };
+    let Some(index) = corrections
+        .iter()
+        .position(|row| contextual_same_neighbors(row, original, prev, next))
+    else {
+        return false;
+    };
+    corrections.remove(index);
+    true
+}
+
+fn contextual_same_neighbors(row: &Value, original: &str, prev: &str, next: &str) -> bool {
+    if !field_text(row, "scope").eq_ignore_ascii_case("contextual") {
+        return false;
+    }
+    let stored = field_text(row, "original");
+    let same_original =
+        stored.eq_ignore_ascii_case(original) || token_cores_equal(&stored, original);
+    if !same_original {
+        return false;
+    }
+    let (row_prev, row_next) = surrounding_words(row);
+    row_prev.eq_ignore_ascii_case(prev) && row_next.eq_ignore_ascii_case(next)
+}
+
+/// Equal spelling cores are not a fix. An original with no letters is not a row.
+fn skip_stored_pair(kind: &str, original: &str, surface: &str) -> bool {
+    if !original.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    kind == "spelling" && token_cores_equal(original, surface)
 }
 
 fn read_learning_value(path: &Path) -> std::io::Result<Value> {
@@ -1646,6 +1709,170 @@ mod tests {
             .expect("grock correction");
         assert_eq!(correction["scope"], "global");
         assert_eq!(value["patterns"]["grock"], "Grok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_sand_clears_the_same_neighbors() {
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-lesson-kept-sand-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learning-data.json");
+        fs::write(
+            &path,
+            r#"{
+  "corrections": [
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "contextual",
+      "surroundingContext": {"prev": "the", "next": ""}
+    },
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "contextual",
+      "surroundingContext": {"prev": "some", "next": "on"}
+    },
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "global"
+    }
+  ],
+  "patterns": {"grock": "Grok"},
+  "quarantine": [],
+  "customWords": []
+}"#,
+        )
+        .unwrap();
+        let typed = "the sand.";
+        let sent = "the sand.";
+        let mut lessons = vec![PendingLesson {
+            typed: typed.into(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        let decision = close_pending(&mut lessons, sent, 1);
+        write_lesson_at(&path, &decision, 5, typed, sent).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let corrections = value["corrections"].as_array().unwrap();
+        assert_eq!(corrections.len(), 2);
+        assert!(
+            corrections.iter().all(|correction| {
+                !(correction["scope"] == "contextual"
+                    && correction["original"] == "sand"
+                    && correction["surroundingContext"]["prev"] == "the"
+                    && correction["surroundingContext"]["next"] == "")
+            }),
+            "kept sand beside the drops that contextual row"
+        );
+        assert!(corrections.iter().any(|correction| {
+            correction["scope"] == "contextual"
+                && correction["original"] == "sand"
+                && correction["surroundingContext"]["prev"] == "some"
+                && correction["surroundingContext"]["next"] == "on"
+        }));
+        assert!(corrections.iter().any(|correction| {
+            correction["scope"] == "global" && correction["original"] == "sand"
+        }));
+        assert_eq!(value["patterns"]["grock"], "Grok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_and_empty_pairs_are_not_stored() {
+        let mut plain = vec![PendingLesson {
+            typed: "working".into(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        let plain = close_pending(&mut plain, "working", 0);
+        assert!(plain.patterns.is_empty());
+
+        let mut punctuated = vec![PendingLesson {
+            typed: "working.".into(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        let punctuated = close_pending(&mut punctuated, "working", 0);
+        assert!(
+            punctuated.patterns.iter().all(|pattern| {
+                !(pattern.key.eq_ignore_ascii_case("working")
+                    && pattern.surface.eq_ignore_ascii_case("working"))
+            }),
+            "working → working is not a correction"
+        );
+
+        let mut decision = heavy_rewrite("qqqq qqqw qqqe", "zzzz zzzx zzzc");
+        let reply = parse_judge(
+            r#"{"pairs":[{"original":"working","preferred":"working","type":"spelling"},{"original":"","preferred":"send the notes today","type":"spelling"}],"grammar":[]}"#,
+        );
+        apply_judge(&mut decision, reply, true);
+        assert!(decision.patterns.iter().all(|pattern| {
+            !(pattern.key.eq_ignore_ascii_case("working")
+                && pattern.surface.eq_ignore_ascii_case("working"))
+        }));
+        assert!(
+            decision.quarantined.iter().all(|entry| entry
+                .original
+                .chars()
+                .any(|c| c.is_alphabetic())
+                && entry.preferred != "send the notes today"),
+            "an empty original is not a quarantine object"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-lesson-identical-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learning-data.json");
+        fs::write(
+            &path,
+            r#"{"corrections":[],"patterns":{},"quarantine":[],"customWords":[]}"#,
+        )
+        .unwrap();
+        write_lesson_at(&path, &plain, 4, "working", "working").unwrap();
+        write_lesson_at(&path, &punctuated, 5, "working.", "working").unwrap();
+        write_lesson_at(&path, &decision, 6, "qqqq qqqw qqqe", "zzzz zzzx zzzc").unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let corrections = value["corrections"].as_array().unwrap();
+        assert!(corrections.iter().all(|correction| {
+            correction["original"] != "working" && correction["original"] != ""
+        }));
+        assert!(value["patterns"].get("working").is_none());
+        let quarantine = value["quarantine"].as_array().unwrap();
+        assert!(quarantine.iter().all(|row| {
+            row["original"]
+                .as_str()
+                .is_some_and(|original| original.chars().any(|c| c.is_alphabetic()))
+                && row["preferred"] != "send the notes today"
+        }));
         let _ = fs::remove_dir_all(&dir);
     }
 

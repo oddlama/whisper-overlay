@@ -202,7 +202,9 @@ pub(crate) fn claim_flushed_audio(id: u64) -> Option<u64> {
     let mut queue = FLUSHED_AUDIO
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let clip = queue.iter_mut().find(|clip| clip.id == id && !clip.claimed)?;
+    let clip = queue
+        .iter_mut()
+        .find(|clip| clip.id == id && !clip.claimed)?;
     clip.claimed = true;
     Some(id)
 }
@@ -481,7 +483,12 @@ async fn finish_lesson(lessons: &mut Vec<PendingLesson>, sent: &str, now: u64) {
     let path = crate::learning::learning_file_path();
     let keep_audio = decision.keep_audio;
     let pairs = clip_pairs(&decision);
-    let wrote = tokio::task::spawn_blocking(move || write_lesson_at(&path, &decision, now)).await;
+    let typed_for_write = typed.clone();
+    let sent_for_write = sent.to_string();
+    let wrote = tokio::task::spawn_blocking(move || {
+        write_lesson_at(&path, &decision, now, &typed_for_write, &sent_for_write)
+    })
+    .await;
     match wrote {
         Ok(Ok(())) => {}
         Ok(Err(error)) => eprintln!("could not merge dictation lesson: {error}"),
@@ -527,6 +534,88 @@ fn surrounding_words(value: &Value) -> (String, String) {
     (side("prev"), side("next"))
 }
 
+/// A spelling pair of two known words is context, not a new global spelling.
+fn known_spelling_context(kind: &str, original: &str, preferred: &str) -> bool {
+    kind == "spelling"
+        && crate::learning::both_known_words(original, preferred, crate::learning::known_words())
+}
+
+/// Previous and next letter cores of the swapped typed token. A missing side is `""`.
+/// The next dictation is matched against the typed neighbors, not the edited line.
+fn swap_neighbors(typed: &str, sent: &str, original: &str, preferred: &str) -> (String, String) {
+    let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
+    let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
+    let Some(index) = swap_index(&typed_tokens, &sent_tokens, original, preferred) else {
+        return (String::new(), String::new());
+    };
+    (
+        neighbor_letter(&typed_tokens, index, -1),
+        neighbor_letter(&typed_tokens, index, 1),
+    )
+}
+
+fn swap_index(typed: &[&str], sent: &[&str], original: &str, preferred: &str) -> Option<usize> {
+    if typed.len() == sent.len() {
+        return typed.iter().zip(sent.iter()).position(|(left, right)| {
+            token_core_is(left, original) && token_core_is(right, preferred)
+        });
+    }
+    let mut typed_index = 0usize;
+    let mut sent_index = 0usize;
+    while typed_index < typed.len() && sent_index < sent.len() {
+        if token_cores_equal(typed[typed_index], sent[sent_index]) {
+            typed_index += 1;
+            sent_index += 1;
+            continue;
+        }
+        if token_core_is(typed[typed_index], original) && token_core_is(sent[sent_index], preferred)
+        {
+            return Some(typed_index);
+        }
+        break;
+    }
+    typed
+        .iter()
+        .position(|token| token_core_is(token, original))
+}
+
+fn neighbor_letter(tokens: &[&str], index: usize, step: isize) -> String {
+    let mut cursor = index as isize;
+    loop {
+        cursor += step;
+        if cursor < 0 || cursor >= tokens.len() as isize {
+            return String::new();
+        }
+        if let Some(core) = letter_core_token(tokens[cursor as usize]) {
+            return core.to_ascii_lowercase();
+        }
+    }
+}
+
+fn token_core_is(token: &str, expected: &str) -> bool {
+    letter_core_token(token).is_some_and(|core| core.eq_ignore_ascii_case(expected))
+}
+
+fn token_cores_equal(left: &str, right: &str) -> bool {
+    match (letter_core_token(left), letter_core_token(right)) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    }
+}
+
+/// One alphabetic run. Internal punctuation has no core, matching `learning`.
+fn letter_core_token(token: &str) -> Option<&str> {
+    let start = token.find(|c: char| c.is_alphanumeric())?;
+    let end_char = token.rfind(|c: char| c.is_alphanumeric())?;
+    let end = end_char + token[end_char..].chars().next()?.len_utf8();
+    let core = &token[start..end];
+    if core.chars().all(|c: char| c.is_alphabetic()) {
+        Some(core)
+    } else {
+        None
+    }
+}
+
 fn json_u64(value: &Value, key: &str) -> u64 {
     let Some(number) = value.get(key).and_then(|field| field.as_number()) else {
         return 0;
@@ -544,7 +633,13 @@ fn json_u64(value: &Value, key: &str) -> u64 {
 /// Identical text is not a quarantine row. An existing quarantine key is kept.
 /// Returns false when the value was left untouched because there is nothing to
 /// merge or the shape cannot be merged safely.
-fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u64) -> bool {
+fn merge_decision_into(
+    current: &mut Value,
+    decision: &LessonDecision,
+    now_ms: u64,
+    typed: &str,
+    sent: &str,
+) -> bool {
     if decision.patterns.is_empty()
         && decision.custom_words.is_empty()
         && decision.quarantined.is_empty()
@@ -587,7 +682,14 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
             continue;
         }
         let correction_type = correction_type_name(&pattern.kind);
-        let identity = format!("{correction_type}|{original}|{preferred}|global||");
+        let contextual = known_spelling_context(&correction_type, &original, &preferred);
+        let (scope, prev, next) = if contextual {
+            let (prev, next) = swap_neighbors(typed, sent, &original, &preferred);
+            ("contextual", prev, next)
+        } else {
+            ("global", String::new(), String::new())
+        };
+        let identity = format!("{correction_type}|{original}|{preferred}|{scope}|{prev}|{next}");
         let Some(corrections) = root
             .get_mut("corrections")
             .and_then(|value| value.as_array_mut())
@@ -611,19 +713,31 @@ fn merge_decision_into(current: &mut Value, decision: &LessonDecision, now_ms: u
                 object.insert("surface".into(), Value::String(surface));
             }
         } else {
-            corrections.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "original": original,
                 "preferred": preferred,
                 "surface": surface,
                 "type": correction_type,
                 "source": "manual-override",
-                "scope": "global",
+                "scope": scope,
                 "timestamp": now_ms,
                 "usageCount": 1,
                 "lastUsed": now_ms,
-            }));
+            });
+            if contextual {
+                if let Some(object) = row.as_object_mut() {
+                    object.insert(
+                        "surroundingContext".into(),
+                        serde_json::json!({
+                            "prev": prev,
+                            "next": next,
+                        }),
+                    );
+                }
+            }
+            corrections.push(row);
         }
-        if pattern_map_allows(&correction_type, usage_count, decision) {
+        if !contextual && pattern_map_allows(&correction_type, usage_count, decision) {
             let first_use_grammar = correction_type == "grammar" && usage_count < 2;
             touched.push((original.clone(), first_use_grammar));
         }
@@ -687,9 +801,9 @@ fn union_quarantine(root: &mut Map<String, Value>, decision: &LessonDecision) {
         } else {
             entry.key.clone()
         };
-        let known = quarantine.iter().any(|row| {
-            row.get("key").and_then(|value| value.as_str()) == Some(key.as_str())
-        });
+        let known = quarantine
+            .iter()
+            .any(|row| row.get("key").and_then(|value| value.as_str()) == Some(key.as_str()));
         if known {
             continue;
         }
@@ -836,7 +950,13 @@ fn cap_corrections(corrections: &mut Vec<Value>) {
     }
 }
 
-fn write_lesson_at(path: &Path, decision: &LessonDecision, now_ms: u64) -> std::io::Result<()> {
+fn write_lesson_at(
+    path: &Path,
+    decision: &LessonDecision,
+    now_ms: u64,
+    typed: &str,
+    sent: &str,
+) -> std::io::Result<()> {
     if decision.patterns.is_empty()
         && decision.custom_words.is_empty()
         && decision.quarantined.is_empty()
@@ -852,7 +972,7 @@ fn write_lesson_at(path: &Path, decision: &LessonDecision, now_ms: u64) -> std::
         );
         return Ok(());
     }
-    if !merge_decision_into(&mut current, decision, now_ms) {
+    if !merge_decision_into(&mut current, decision, now_ms, typed, sent) {
         eprintln!(
             "learning file {} is not mergeable; not overwriting",
             path.display()
@@ -1404,8 +1524,8 @@ mod tests {
             .iter()
             .any(|pattern| pattern.surface == "Grok"));
         assert!(!decision.quarantined.is_empty());
-        write_lesson_at(&path, &decision, 5).unwrap();
-        write_lesson_at(&path, &decision, 9).unwrap();
+        write_lesson_at(&path, &decision, 5, "Grock ab", "Grok xy").unwrap();
+        write_lesson_at(&path, &decision, 9, "Grock ab", "Grok xy").unwrap();
         let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["extra"], 1);
         let corrections = value["corrections"].as_array().unwrap();
@@ -1450,6 +1570,85 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `sand` and `send` are known. `grock` is not. Drop clears the override.
+    struct SandSendWords {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SandSendWords {
+        fn set() -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let path = std::env::temp_dir().join("whisper-overlay-dictation-word-list.txt");
+            fs::write(&path, "sand\nsend\n").expect("dictation word list");
+            std::env::set_var("DICTATION_WORD_LIST", &path);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for SandSendWords {
+        fn drop(&mut self) {
+            std::env::remove_var("DICTATION_WORD_LIST");
+        }
+    }
+
+    fn written_lesson(label: &str, typed: &str, sent: &str) -> (PathBuf, Value) {
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-lesson-{label}-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learning-data.json");
+        let mut lessons = vec![PendingLesson {
+            typed: typed.into(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        let decision = close_pending(&mut lessons, sent, 1);
+        write_lesson_at(&path, &decision, 5, typed, sent).unwrap();
+        let value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        (dir, value)
+    }
+
+    #[test]
+    fn sand_to_send_is_contextual() {
+        let _words = SandSendWords::set();
+        let (dir, value) = written_lesson("sand", "prior to the sand.", "prior to the send.");
+        let correction = value["corrections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|correction| correction["original"] == "sand")
+            .expect("sand correction");
+        assert_eq!(correction["scope"], "contextual");
+        assert_eq!(correction["source"], "manual-override");
+        assert_eq!(correction["surface"], "send");
+        assert_eq!(correction["surroundingContext"]["prev"], "the");
+        assert_eq!(correction["surroundingContext"]["next"], "");
+        assert!(value["patterns"].get("sand").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grock_to_grok_stays_global() {
+        let _words = SandSendWords::set();
+        let (dir, value) = written_lesson("grock", "Grock", "Grok");
+        let correction = value["corrections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|correction| correction["original"] == "grock")
+            .expect("grock correction");
+        assert_eq!(correction["scope"], "global");
+        assert_eq!(value["patterns"]["grock"], "Grok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn later_last_used_keeps_its_surface() {
         let mut current = serde_json::json!({
@@ -1475,7 +1674,7 @@ mod tests {
             session_id: 0,
         }];
         let decision = close_pending(&mut lessons, "Grok", 0);
-        merge_decision_into(&mut current, &decision, 5);
+        merge_decision_into(&mut current, &decision, 5, "Grock", "Grok");
         assert_eq!(current["corrections"][0]["surface"], "GROK");
         assert_eq!(current["corrections"][0]["usageCount"], 5);
         assert_eq!(current["corrections"][0]["lastUsed"], 50);
@@ -1521,7 +1720,7 @@ mod tests {
             session_id: 0,
         }];
         let decision = close_pending(&mut lessons, "Grok", 0);
-        merge_decision_into(&mut current, &decision, 5000);
+        merge_decision_into(&mut current, &decision, 5000, "Grock", "Grok");
         let corrections = current["corrections"].as_array().unwrap();
         assert_eq!(corrections.len(), 1000);
         assert!(corrections
@@ -1579,7 +1778,10 @@ mod tests {
             .collect();
         let mut stems: Vec<String> = names
             .iter()
-            .filter_map(|name| name.strip_suffix(".wav").or_else(|| name.strip_suffix(".json")))
+            .filter_map(|name| {
+                name.strip_suffix(".wav")
+                    .or_else(|| name.strip_suffix(".json"))
+            })
             .map(str::to_string)
             .collect();
         stems.sort();
@@ -1587,8 +1789,14 @@ mod tests {
         assert_eq!(stems.len(), 200);
         assert!(!stems.iter().any(|stem| stem == "clip-0000"));
         for stem in &stems {
-            assert!(dir.join(format!("{stem}.wav")).is_file(), "{stem} missing wav");
-            assert!(dir.join(format!("{stem}.json")).is_file(), "{stem} missing json");
+            assert!(
+                dir.join(format!("{stem}.wav")).is_file(),
+                "{stem} missing wav"
+            );
+            assert!(
+                dir.join(format!("{stem}.json")).is_file(),
+                "{stem} missing json"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1632,7 +1840,13 @@ mod tests {
                 "type": "spelling"
             }]
         });
-        merge_decision_into(&mut current, &decision, 5);
+        merge_decision_into(
+            &mut current,
+            &decision,
+            5,
+            "qqqq qqqw qqqe",
+            "zzzz zzzx zzzc",
+        );
         let quarantine = current["quarantine"].as_array().expect("quarantine array");
         assert!(quarantine.iter().any(|row| row["key"] == "keep"));
         assert!(quarantine.iter().any(|row| {
@@ -1642,7 +1856,9 @@ mod tests {
                 && row["type"] == "spelling"
                 && row["reason"] == "short-token-spelling-pair"
         }));
-        let corrections = current.get("corrections").and_then(|value| value.as_array());
+        let corrections = current
+            .get("corrections")
+            .and_then(|value| value.as_array());
         assert!(corrections
             .map(|rows| rows.iter().all(|row| row["original"] != "ab"))
             .unwrap_or(true));
@@ -1658,11 +1874,8 @@ mod tests {
             .is_none(),
             "a failed stat must not become offset 0"
         );
-        let root = std::env::temp_dir().join(format!(
-            "whisper-stat-{}-{}",
-            std::process::id(),
-            wall_ms()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("whisper-stat-{}-{}", std::process::id(), wall_ms()));
         let _ = fs::remove_dir_all(&root);
         let session = root.join("blocked");
         fs::create_dir_all(&session).unwrap();
@@ -1692,14 +1905,23 @@ mod tests {
         assert!(decision.patterns.is_empty());
         assert!(decision.grammar.is_empty());
         let mut current = serde_json::json!({});
-        assert!(!merge_decision_into(&mut current, &decision, 1));
+        assert!(!merge_decision_into(
+            &mut current,
+            &decision,
+            1,
+            "should of",
+            "should of",
+        ));
         assert!(current.get("corrections").is_none());
     }
 
     #[test]
     fn grammar_usage_count_one_does_not_change_patterns() {
         let mut decision = heavy_rewrite("qqqq qqqw qqqe", "zzzz zzzx zzzc");
-        assert!(decision.patterns.is_empty(), "the rewrite itself is not a pair");
+        assert!(
+            decision.patterns.is_empty(),
+            "the rewrite itself is not a pair"
+        );
         assert!(!decision.keep_audio);
         let reply = parse_judge(
             r#"{"pairs":[{"original":"was","preferred":"were","type":"grammar"}],"grammar":[]}"#,
@@ -1711,7 +1933,13 @@ mod tests {
             "quarantine": [],
             "customWords": []
         });
-        assert!(merge_decision_into(&mut current, &decision, 5));
+        assert!(merge_decision_into(
+            &mut current,
+            &decision,
+            5,
+            "qqqq qqqw qqqe",
+            "zzzz zzzx zzzc",
+        ));
         let grammar = current["corrections"]
             .as_array()
             .unwrap()
@@ -1726,7 +1954,13 @@ mod tests {
             "a first accepted grammar pair is stored but not a replacement"
         );
 
-        assert!(merge_decision_into(&mut current, &decision, 6));
+        assert!(merge_decision_into(
+            &mut current,
+            &decision,
+            6,
+            "qqqq qqqw qqqe",
+            "zzzz zzzx zzzc",
+        ));
         let grammar = current["corrections"]
             .as_array()
             .unwrap()
@@ -1758,7 +1992,13 @@ mod tests {
             "quarantine": [],
             "customWords": []
         });
-        assert!(merge_decision_into(&mut current, &decision, 11));
+        assert!(merge_decision_into(
+            &mut current,
+            &decision,
+            11,
+            "qqqq qqqw qqqe",
+            "zzzz zzzx zzzc",
+        ));
         assert_eq!(current["patterns"]["was"], "Waz");
         let grammar = current["corrections"]
             .as_array()
@@ -1797,7 +2037,13 @@ mod tests {
             && pattern.surface == "were"
             && pattern.kind == "grammar"));
         let mut current = serde_json::json!({});
-        assert!(merge_decision_into(&mut current, &decision, 5));
+        assert!(merge_decision_into(
+            &mut current,
+            &decision,
+            5,
+            "Grock ship it",
+            "Grok please write the release notes",
+        ));
         let corrections = current["corrections"].as_array().unwrap();
         let stored = corrections
             .iter()

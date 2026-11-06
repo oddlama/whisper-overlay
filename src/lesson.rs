@@ -13,9 +13,10 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::app::UiAction;
 use crate::learning::{
-    apply_judge, correction_type_name, decide_lesson, kept_original_contexts, omit_reverted_pairs,
-    parse_judge, reverted_applied, sent_line_finding, surface_for_token, LearningFile,
-    LessonDecision,
+    align_tokens, alphanumeric_core, apply_judge, both_known_words, correction_type_name,
+    decide_lesson, kept_original_contexts, neighbor_core, omit_reverted_pairs, parse_judge,
+    reverted_applied, sent_line_finding, surface_for_token, whitespace_spans, with_known_words,
+    AlignOp, LearningFile, LessonDecision,
 };
 
 /// At most this many hearing clips. A clip is `stem.wav` plus `stem.json`, deleted together.
@@ -569,8 +570,7 @@ fn surrounding_words(value: &Value) -> (String, String) {
 
 /// A spelling pair of two known words is context, not a new global spelling.
 fn known_spelling_context(kind: &str, original: &str, preferred: &str) -> bool {
-    kind == "spelling"
-        && crate::learning::both_known_words(original, preferred, crate::learning::known_words())
+    kind == "spelling" && with_known_words(|words| both_known_words(original, preferred, words))
 }
 
 /// Previous and next letter cores of the swapped typed token. A missing side is `""`.
@@ -594,22 +594,20 @@ fn swap_index(typed: &[&str], sent: &[&str], original: &str, preferred: &str) ->
         });
     }
     let mut typed_index = 0usize;
-    let mut sent_index = 0usize;
-    while typed_index < typed.len() && sent_index < sent.len() {
-        if token_cores_equal(typed[typed_index], sent[sent_index]) {
-            typed_index += 1;
-            sent_index += 1;
-            continue;
+    for op in align_tokens(typed, sent) {
+        match op {
+            AlignOp::Same => typed_index += 1,
+            AlignOp::Sub(left, right) => {
+                if token_core_is(left, original) && token_core_is(right, preferred) {
+                    return Some(typed_index);
+                }
+                typed_index += 1;
+            }
+            AlignOp::Del => typed_index += 1,
+            AlignOp::Ins => {}
         }
-        if token_core_is(typed[typed_index], original) && token_core_is(sent[sent_index], preferred)
-        {
-            return Some(typed_index);
-        }
-        break;
     }
-    typed
-        .iter()
-        .position(|token| token_core_is(token, original))
+    None
 }
 
 fn neighbor_letter(tokens: &[&str], index: usize, step: isize) -> String {
@@ -1433,7 +1431,10 @@ fn replacement_phrase(notice: &ReplacementNotice) -> Option<String> {
     if prev.is_empty() {
         Some(format!("{original} → {surface}"))
     } else {
-        Some(format!("{original} → {surface}, after \"{prev}\""))
+        Some(format!(
+            "{original} → {surface}, after \"{}\"",
+            prev.to_ascii_lowercase()
+        ))
     }
 }
 
@@ -1478,52 +1479,37 @@ fn replacement_applied(typed: &str, file: &LearningFile) -> Option<ReplacementNo
     None
 }
 
-fn whitespace_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut rest = text;
-    let mut offset = 0usize;
-    while !rest.is_empty() {
-        let ws_len = rest
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(rest.len());
-        rest = &rest[ws_len..];
-        offset += ws_len;
-        if rest.is_empty() {
-            break;
-        }
-        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        spans.push((offset, offset + token_len));
-        rest = &rest[token_len..];
-        offset += token_len;
-    }
-    spans
+#[derive(Debug, PartialEq, Eq)]
+enum PreviewBranch {
+    /// Deterministic finding. Shown now. The judge is not called.
+    Deterministic,
+    /// Replacement and no deterministic finding. Shown now. The judge may replace it.
+    ReplacementThenJudge,
+    /// Nothing to show yet. Wait for the judge.
+    WaitForJudge,
+    /// Preview already closed. Do not publish.
+    Closed,
 }
 
-/// Leading punctuation, one alphanumeric run, then trailing punctuation.
-/// Internal punctuation means this token has no single core.
-fn alphanumeric_core(token: &str) -> Option<(&str, &str, &str)> {
-    let start = token.find(|c: char| c.is_alphanumeric())?;
-    let end_char = token.rfind(|c: char| c.is_alphanumeric())?;
-    let end = end_char + token[end_char..].chars().next()?.len_utf8();
-    let core = &token[start..end];
-    if core.chars().all(|c| c.is_alphanumeric()) {
-        Some((&token[..start], core, &token[end..]))
+fn preview_branch(
+    open: bool,
+    deterministic: Option<&str>,
+    replacement: Option<&ReplacementNotice>,
+) -> PreviewBranch {
+    if !open {
+        PreviewBranch::Closed
+    } else if deterministic.is_some() {
+        PreviewBranch::Deterministic
+    } else if replacement.is_some() {
+        PreviewBranch::ReplacementThenJudge
     } else {
-        None
+        PreviewBranch::WaitForJudge
     }
 }
 
-fn neighbor_core<'a>(cores: &[Option<&'a str>], index: usize, step: isize) -> Option<&'a str> {
-    let mut cursor = index as isize;
-    loop {
-        cursor += step;
-        if cursor < 0 || cursor >= cores.len() as isize {
-            return None;
-        }
-        if let Some(core) = cores[cursor as usize] {
-            return Some(core);
-        }
-    }
+/// A replacement that already showed stays up when the judge has no grammar.
+fn publish_after_judge(had_replacement: bool, grammar: Option<&str>) -> bool {
+    !(had_replacement && grammar.is_none())
 }
 
 /// The typed line is in the terminal and has not been sent. Grammar comes from
@@ -1533,11 +1519,26 @@ fn neighbor_core<'a>(cores: &[Option<&'a str>], index: usize, step: isize) -> Op
 async fn preview_grammar(session_id: u64, typed: String, heard: String) {
     let replacement = first_replacement(&heard);
     let deterministic = sent_line_finding(&typed, &[]);
-    if let Some(message) = immediate_notice(deterministic.as_deref(), replacement.as_ref()) {
-        show_for_reading(session_id, message).await;
-        if deterministic.is_some() {
+    match preview_branch(
+        preview_is_open(session_id),
+        deterministic.as_deref(),
+        replacement.as_ref(),
+    ) {
+        PreviewBranch::Closed => return,
+        PreviewBranch::Deterministic => {
+            if let Some(message) = immediate_notice(deterministic.as_deref(), replacement.as_ref())
+            {
+                show_for_reading(session_id, message).await;
+            }
             return;
         }
+        PreviewBranch::ReplacementThenJudge => {
+            if let Some(message) = immediate_notice(deterministic.as_deref(), replacement.as_ref())
+            {
+                show_for_reading(session_id, message).await;
+            }
+        }
+        PreviewBranch::WaitForJudge => {}
     }
     if !preview_is_open(session_id) {
         return;
@@ -1548,7 +1549,7 @@ async fn preview_grammar(session_id: u64, typed: String, heard: String) {
     }
     let grammar =
         sent_line_finding(&typed, &judge.grammar).filter(|message| !message.trim().is_empty());
-    if replacement.is_some() && grammar.is_none() {
+    if !publish_after_judge(replacement.is_some(), grammar.as_deref()) {
         return;
     }
     show_notice(session_id, grammar.as_deref(), replacement).await;
@@ -1689,6 +1690,62 @@ mod tests {
             notice_line(None, Some(no_neighbor)).as_deref(),
             Some("Grock → Grok")
         );
+    }
+
+    #[test]
+    fn notice_lowercases_the_neighbor() {
+        let notice = ReplacementNotice {
+            original: "sand".into(),
+            surface: "send".into(),
+            prev: "The".into(),
+        };
+        assert_eq!(
+            replacement_phrase(&notice).as_deref(),
+            Some("sand → send, after \"the\"")
+        );
+        assert_eq!(notice.prev, "The");
+    }
+
+    #[test]
+    fn preview_steps_cover_the_four_branches() {
+        let replacement = ReplacementNotice {
+            original: "sand".into(),
+            surface: "send".into(),
+            prev: "the".into(),
+        };
+        let finding = Some("Missing space after comma");
+        assert_eq!(
+            preview_branch(true, finding, None),
+            PreviewBranch::Deterministic
+        );
+        assert!(immediate_notice(finding, None).is_some());
+        assert_eq!(
+            preview_branch(true, None, Some(&replacement)),
+            PreviewBranch::ReplacementThenJudge
+        );
+        assert!(immediate_notice(None, Some(&replacement)).is_some());
+        assert!(publish_after_judge(true, Some("they was")));
+        assert!(!publish_after_judge(true, None));
+        assert_eq!(
+            preview_branch(true, None, None),
+            PreviewBranch::WaitForJudge
+        );
+        assert!(immediate_notice(None, None).is_none());
+        assert_eq!(
+            preview_branch(false, finding, Some(&replacement)),
+            PreviewBranch::Closed
+        );
+        assert_eq!(
+            preview_branch(true, finding, Some(&replacement)),
+            PreviewBranch::Deterministic
+        );
+    }
+
+    #[test]
+    fn unequal_line_uses_the_aligned_swap() {
+        let (prev, next) = swap_neighbors("sand the sand", "extra sand the send", "sand", "send");
+        assert_eq!(prev, "the");
+        assert_eq!(next, "");
     }
 
     #[test]
@@ -1973,15 +2030,14 @@ mod tests {
     }
 
     /// `sand`, `send`, `was`, `were`, and `i` are known. `grock` is not.
-    /// Drop clears the override. Same path as the learning tests; the list is cached.
+    /// Drop clears the override. Same path as the learning tests.
     struct SandSendWords {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl SandSendWords {
         fn set() -> Self {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let lock = crate::learning::lock_dictation_word_list();
             let path = std::env::temp_dir().join("whisper-overlay-dictation-word-list.txt");
             fs::write(&path, "sand\nsend\nwas\nwere\ni\n").expect("dictation word list");
             std::env::set_var("DICTATION_WORD_LIST", &path);
@@ -2139,6 +2195,78 @@ mod tests {
     }
 
     #[test]
+    fn kept_sand_uses_the_typed_neighbors() {
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-lesson-kept-typed-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learning-data.json");
+        fs::write(
+            &path,
+            r#"{
+  "corrections": [
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "contextual",
+      "surroundingContext": {"prev": "the", "next": "please"}
+    },
+    {
+      "original": "sand",
+      "preferred": "send",
+      "surface": "send",
+      "type": "spelling",
+      "source": "manual-override",
+      "scope": "contextual",
+      "surroundingContext": {"prev": "extra", "next": "please"}
+    }
+  ],
+  "patterns": {},
+  "quarantine": [],
+  "customWords": []
+}"#,
+        )
+        .unwrap();
+        let typed = "the sand please.";
+        let sent = "the sand extra please.";
+        let mut lessons = vec![PendingLesson {
+            typed: typed.into(),
+            heard: String::new(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        let mut decision = close_pending(&mut lessons, sent, 1);
+        write_lesson_at(&path, &mut decision, 5, "", typed, sent).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let corrections = value["corrections"].as_array().unwrap();
+        assert!(
+            corrections.iter().all(|correction| {
+                !(correction["scope"] == "contextual"
+                    && correction["original"] == "sand"
+                    && correction["surroundingContext"]["prev"] == "the"
+                    && correction["surroundingContext"]["next"] == "please")
+            }),
+            "kept sand uses the typed neighbors, not the inserted word"
+        );
+        assert!(corrections.iter().any(|correction| {
+            correction["scope"] == "contextual"
+                && correction["original"] == "sand"
+                && correction["surroundingContext"]["prev"] == "extra"
+                && correction["surroundingContext"]["next"] == "please"
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reverted_sand_clears_the_applied_row() {
         let dir = std::env::temp_dir().join(format!(
             "whisper-lesson-reverted-sand-{}-{}",
@@ -2231,6 +2359,64 @@ mod tests {
             !(correction["original"] == "send"
                 && (correction["preferred"] == "sand" || correction["surface"] == "sand"))
         }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverted_unknown_word_is_not_stored() {
+        let _words = SandSendWords::set();
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-lesson-reverted-grock-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learning-data.json");
+        fs::write(
+            &path,
+            r#"{"corrections":[],"patterns":{},"quarantine":[{"key":"keep","original":"nope","preferred":"nah","type":"spelling"}],"customWords":["alpha"]}"#,
+        )
+        .unwrap();
+        let heard = "Grock";
+        let typed = "Grok";
+        let sent = "Grock";
+        let mut lessons = vec![PendingLesson {
+            typed: typed.into(),
+            heard: heard.into(),
+            session_dir: PathBuf::new(),
+            offset: 0,
+            deadline_ms: 10,
+            pcm: Vec::new(),
+            session_id: 0,
+        }];
+        let mut decision = close_pending(&mut lessons, sent, 0);
+        assert!(
+            decision
+                .custom_words
+                .iter()
+                .all(|word| !word.eq_ignore_ascii_case("grock")),
+            "restored grock is not a custom word"
+        );
+        assert!(
+            decision.quarantined.iter().all(|entry| {
+                !(entry.original.eq_ignore_ascii_case("grok")
+                    && entry.preferred.eq_ignore_ascii_case("grock"))
+            }),
+            "the reverse pair is not quarantined"
+        );
+        write_lesson_at(&path, &mut decision, 5, heard, typed, sent).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let words = value["customWords"].as_array().unwrap();
+        assert!(words.iter().all(|word| word != "grock"));
+        assert!(words.iter().any(|word| word == "alpha"));
+        let quarantine = value["quarantine"].as_array().unwrap();
+        assert!(quarantine.iter().all(|row| {
+            row["key"] != "spelling|grok=>grock"
+                && !(row["original"] == "grok" && row["preferred"] == "grock")
+                && !(row["original"] == "Grok" && row["preferred"] == "Grock")
+        }));
+        assert!(quarantine.iter().any(|row| row["key"] == "keep"));
         let _ = fs::remove_dir_all(&dir);
     }
 

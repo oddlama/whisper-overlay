@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use serde::Deserialize;
 
@@ -113,23 +113,7 @@ pub(crate) fn apply_token_surfaces(text: &str, file: &LearningFile) -> String {
         return text.to_string();
     }
 
-    let mut tokens: Vec<(usize, usize)> = Vec::new();
-    let mut rest = text;
-    let mut offset = 0usize;
-    while !rest.is_empty() {
-        let ws_len = rest
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(rest.len());
-        rest = &rest[ws_len..];
-        offset += ws_len;
-        if rest.is_empty() {
-            break;
-        }
-        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        tokens.push((offset, offset + token_len));
-        rest = &rest[token_len..];
-        offset += token_len;
-    }
+    let tokens = whitespace_spans(text);
 
     let cores: Vec<Option<&str>> = tokens
         .iter()
@@ -220,9 +204,31 @@ fn replace_token(token: &str, patterns: &[Pattern]) -> String {
     token.to_string()
 }
 
+/// Whitespace-separated token byte ranges. The separator itself is not a span.
+pub(crate) fn whitespace_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    let mut offset = 0usize;
+    while !rest.is_empty() {
+        let ws_len = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        rest = &rest[ws_len..];
+        offset += ws_len;
+        if rest.is_empty() {
+            break;
+        }
+        let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        spans.push((offset, offset + token_len));
+        rest = &rest[token_len..];
+        offset += token_len;
+    }
+    spans
+}
+
 /// Leading punctuation, one alphanumeric run, then trailing punctuation.
 /// Internal punctuation means this token has no single core.
-fn alphanumeric_core(token: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn alphanumeric_core(token: &str) -> Option<(&str, &str, &str)> {
     let start = token.find(|c: char| c.is_alphanumeric())?;
     let end_char = token.rfind(|c: char| c.is_alphanumeric())?;
     let end = end_char + token[end_char..].chars().next()?.len_utf8();
@@ -305,7 +311,7 @@ fn global_surface(token: &str, file: &LearningFile) -> Option<String> {
 /// A dictionary pair is not a global spelling. Grammar and capitalization
 /// still apply when a correction of that kind has this original and preferred.
 fn passes_known_word_gate(token: &str, surface: &str, file: &LearningFile) -> bool {
-    if !both_known_words(token, surface, known_words()) {
+    if !with_known_words(|words| both_known_words(token, surface, words)) {
         return true;
     }
     file.corrections.iter().any(|correction| {
@@ -345,15 +351,44 @@ fn lower_letter_core(token: &str) -> Option<String> {
 }
 
 /// `DICTATION_WORD_LIST` while that file exists; otherwise the system
-/// dictionary, then the frequency list. Each list is read once. No file
-/// means no word is known, so global replacements stay.
-pub(crate) fn known_words() -> &'static HashSet<String> {
-    if let Some(path) = dictation_word_list_override() {
-        static OVERRIDE: OnceLock<HashSet<String>> = OnceLock::new();
-        return OVERRIDE.get_or_init(|| read_word_list(&path));
+/// dictionary, then the frequency list. The set reloads when that path
+/// changes. No file means no word is known, so global replacements stay.
+pub(crate) fn with_known_words<T>(use_words: impl FnOnce(&HashSet<String>) -> T) -> T {
+    let mut cache = KNOWN_WORDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = word_list_key();
+    let reload = cache
+        .as_ref()
+        .map(|(cached, _)| cached != &key)
+        .unwrap_or(true);
+    if reload {
+        let words = if key.is_empty() {
+            HashSet::new()
+        } else {
+            read_word_list(Path::new(&key))
+        };
+        *cache = Some((key, words));
     }
-    static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
-    WORDS.get_or_init(|| read_word_list_path(default_word_list()))
+    use_words(&cache.as_ref().expect("word list").1)
+}
+
+static KNOWN_WORDS: Mutex<Option<(String, HashSet<String>)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn lock_dictation_word_list() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn word_list_key() -> String {
+    if let Some(path) = dictation_word_list_override() {
+        return path.to_string_lossy().into_owned();
+    }
+    match default_word_list() {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => String::new(),
+    }
 }
 
 fn dictation_word_list_override() -> Option<PathBuf> {
@@ -370,13 +405,6 @@ fn default_word_list() -> Option<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .find(|path| path.is_file())
-}
-
-fn read_word_list_path(path: Option<PathBuf>) -> HashSet<String> {
-    match path {
-        Some(path) => read_word_list(&path),
-        None => HashSet::new(),
-    }
 }
 
 fn read_word_list(path: &Path) -> HashSet<String> {
@@ -506,9 +534,11 @@ fn has_text(value: &str) -> bool {
 
 fn correction_quarantined(file: &LearningFile, correction: &Correction) -> bool {
     let kind = correction.kind.as_str();
-    if file.quarantine.iter().any(|entry| {
-        entry_matches_pair(entry, kind, &correction.original, &correction.preferred)
-    }) {
+    if file
+        .quarantine
+        .iter()
+        .any(|entry| entry_matches_pair(entry, kind, &correction.original, &correction.preferred))
+    {
         return true;
     }
     correction.surface.as_deref().is_some_and(|surface| {
@@ -655,7 +685,7 @@ enum PairFate {
     Quarantine(&'static str),
 }
 
-enum AlignOp<'a> {
+pub(crate) enum AlignOp<'a> {
     Same,
     Sub(&'a str, &'a str),
     Del,
@@ -709,27 +739,27 @@ pub(crate) fn decide_lesson(typed: &str, sent: &str, now_ms: u64) -> LessonDecis
 }
 
 /// Sent tokens whose letter core still matches the typed token. `prev` and
-/// `next` are that sent token's neighbor cores. A missing side is `""`.
+/// `next` are that typed token's neighbor cores. A missing side is `""`.
 pub(crate) fn kept_original_contexts(typed: &str, sent: &str) -> Vec<(String, String, String)> {
     let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
     let sent_tokens: Vec<&str> = sent.split_whitespace().collect();
     let ops = align_tokens(&typed_tokens, &sent_tokens);
-    let mut sent_index = 0usize;
+    let mut typed_index = 0usize;
     let mut kept = Vec::new();
     for op in ops {
         match op {
             AlignOp::Same => {
-                push_kept_context(&mut kept, &sent_tokens, sent_index);
-                sent_index += 1;
+                push_kept_context(&mut kept, &typed_tokens, typed_index);
+                typed_index += 1;
             }
             AlignOp::Sub(original, preferred) => {
                 if letter_cores_equal(original, preferred) {
-                    push_kept_context(&mut kept, &sent_tokens, sent_index);
+                    push_kept_context(&mut kept, &typed_tokens, typed_index);
                 }
-                sent_index += 1;
+                typed_index += 1;
             }
-            AlignOp::Del => {}
-            AlignOp::Ins => sent_index += 1,
+            AlignOp::Del => typed_index += 1,
+            AlignOp::Ins => {}
         }
     }
     kept
@@ -745,7 +775,7 @@ pub(crate) struct RevertedToken {
 }
 
 /// Sent core matches the heard core and the typed core does not.
-/// `prev` and `next` are that sent token's neighbor cores. A missing side is `""`.
+/// `prev` and `next` are that heard token's neighbor cores. A missing side is `""`.
 pub(crate) fn reverted_applied(heard: &str, typed: &str, sent: &str) -> Vec<RevertedToken> {
     let heard_tokens: Vec<&str> = heard.split_whitespace().collect();
     let typed_tokens: Vec<&str> = typed.split_whitespace().collect();
@@ -753,16 +783,14 @@ pub(crate) fn reverted_applied(heard: &str, typed: &str, sent: &str) -> Vec<Reve
     let heard_for_typed = heard_aligned_to_typed(&heard_tokens, &typed_tokens);
     let ops = align_tokens(&typed_tokens, &sent_tokens);
     let mut typed_index = 0usize;
-    let mut sent_index = 0usize;
     let mut found = Vec::new();
     for op in ops {
         match op {
-            AlignOp::Same => {
-                typed_index += 1;
-                sent_index += 1;
-            }
+            AlignOp::Same => typed_index += 1,
             AlignOp::Sub(original, preferred) => {
-                if let Some(heard_token) = heard_for_typed.get(typed_index).copied().flatten() {
+                if let Some((heard_index, heard_token)) =
+                    heard_for_typed.get(typed_index).copied().flatten()
+                {
                     if letter_cores_equal(preferred, heard_token)
                         && !letter_cores_equal(original, heard_token)
                     {
@@ -772,25 +800,32 @@ pub(crate) fn reverted_applied(heard: &str, typed: &str, sent: &str) -> Vec<Reve
                             found.push(RevertedToken {
                                 heard: heard_core.to_ascii_lowercase(),
                                 typed: typed_core.to_ascii_lowercase(),
-                                prev: kept_neighbor(&sent_tokens, sent_index, -1),
-                                next: kept_neighbor(&sent_tokens, sent_index, 1),
+                                prev: kept_neighbor(&heard_tokens, heard_index, -1),
+                                next: kept_neighbor(&heard_tokens, heard_index, 1),
                             });
                         }
                     }
                 }
                 typed_index += 1;
-                sent_index += 1;
             }
             AlignOp::Del => typed_index += 1,
-            AlignOp::Ins => sent_index += 1,
+            AlignOp::Ins => {}
         }
     }
     found
 }
 
-fn heard_aligned_to_typed<'a>(heard: &[&'a str], typed: &[&'a str]) -> Vec<Option<&'a str>> {
+fn heard_aligned_to_typed<'a>(
+    heard: &[&'a str],
+    typed: &[&'a str],
+) -> Vec<Option<(usize, &'a str)>> {
     if heard.len() == typed.len() {
-        return heard.iter().copied().map(Some).collect();
+        return heard
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, token)| Some((index, token)))
+            .collect();
     }
     let mut map = vec![None; typed.len()];
     let ops = align_tokens(heard, typed);
@@ -800,7 +835,9 @@ fn heard_aligned_to_typed<'a>(heard: &[&'a str], typed: &[&'a str]) -> Vec<Optio
         match op {
             AlignOp::Same | AlignOp::Sub(_, _) => {
                 if typed_index < map.len() {
-                    map[typed_index] = heard.get(heard_index).copied();
+                    if let Some(token) = heard.get(heard_index).copied() {
+                        map[typed_index] = Some((heard_index, token));
+                    }
                 }
                 heard_index += 1;
                 typed_index += 1;
@@ -812,7 +849,8 @@ fn heard_aligned_to_typed<'a>(heard: &[&'a str], typed: &[&'a str]) -> Vec<Optio
     map
 }
 
-/// Drop `typed → sent` where that sent core is the heard word the rule replaced.
+/// Drop the reverse `typed → heard` pattern, its custom word, and its quarantine row.
+/// `keep_audio` is false when no spelling pattern remains.
 pub(crate) fn omit_reverted_pairs(
     decision: &mut LessonDecision,
     heard: &str,
@@ -824,13 +862,39 @@ pub(crate) fn omit_reverted_pairs(
         return;
     }
     decision.patterns.retain(|pattern| {
-        let surface = letter_core(&pattern.surface)
-            .map(|core| core.to_ascii_lowercase())
-            .unwrap_or_else(|| pattern.surface.trim().to_ascii_lowercase());
+        !reverts
+            .iter()
+            .any(|revert| matches_reverted_pair(&pattern.key, &pattern.surface, revert))
+    });
+    decision.custom_words.retain(|word| {
         !reverts.iter().any(|revert| {
-            pattern.key.eq_ignore_ascii_case(&revert.typed) && surface == revert.heard
+            let core = letter_core(word)
+                .map(|core| core.to_ascii_lowercase())
+                .unwrap_or_else(|| word.trim().to_ascii_lowercase());
+            core == revert.heard
         })
     });
+    decision.quarantined.retain(|entry| {
+        !reverts
+            .iter()
+            .any(|revert| matches_reverted_pair(&entry.original, &entry.preferred, revert))
+    });
+    if !decision
+        .patterns
+        .iter()
+        .any(|pattern| pattern.kind.eq_ignore_ascii_case("spelling"))
+    {
+        decision.keep_audio = false;
+    }
+}
+
+fn matches_reverted_pair(original: &str, preferred: &str, revert: &RevertedToken) -> bool {
+    let core = |token: &str| {
+        letter_core(token)
+            .map(|core| core.to_ascii_lowercase())
+            .unwrap_or_else(|| token.trim().to_ascii_lowercase())
+    };
+    core(original) == revert.typed && core(preferred) == revert.heard
 }
 
 fn push_kept_context(kept: &mut Vec<(String, String, String)>, tokens: &[&str], index: usize) {
@@ -1261,7 +1325,7 @@ fn levenshtein(left: &[char], right: &[char]) -> usize {
     costs[right.len()]
 }
 
-fn align_tokens<'a>(typed: &[&'a str], sent: &[&'a str]) -> Vec<AlignOp<'a>> {
+pub(crate) fn align_tokens<'a>(typed: &[&'a str], sent: &[&'a str]) -> Vec<AlignOp<'a>> {
     let typed_norm: Vec<String> = typed.iter().copied().map(normalize_token).collect();
     let sent_norm: Vec<String> = sent.iter().copied().map(normalize_token).collect();
     let n = typed.len();
@@ -1339,7 +1403,11 @@ fn choose_step(sub: f64, del: f64, ins: f64, prefer_sub: bool) -> (f64, Step) {
     (best_cost, best)
 }
 
-fn neighbor_core<'a>(cores: &[Option<&'a str>], index: usize, step: isize) -> Option<&'a str> {
+pub(crate) fn neighbor_core<'a>(
+    cores: &[Option<&'a str>],
+    index: usize,
+    step: isize,
+) -> Option<&'a str> {
     let mut cursor = index as isize;
     loop {
         cursor += step;
@@ -1501,6 +1569,16 @@ mod tests {
     }
 
     #[test]
+    fn reverted_word_does_not_keep_audio() {
+        point_at_empty_learning_file();
+        let mut decision = decide_lesson("send", "sand", 0);
+        assert!(decision.keep_audio);
+        omit_reverted_pairs(&mut decision, "sand", "send", "sand");
+        assert!(decision.patterns.is_empty());
+        assert!(!decision.keep_audio);
+    }
+
+    #[test]
     fn stored_should_of_is_not_returned_and_stays_in_the_file() {
         let dir = std::env::temp_dir().join(format!(
             "whisper-should-of-{}-{}",
@@ -1566,16 +1644,49 @@ mod tests {
     }
 
     /// `sand`, `send`, `was`, `were`, and `i` are known. `grock` is not.
-    /// Cleared before the process continues. The path is cached on first read.
+    /// Cleared before the process continues.
     fn with_dictation_word_list(body: impl FnOnce()) {
-        use std::sync::Mutex;
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().expect("dictation word list lock");
+        let _guard = lock_dictation_word_list();
         let path = std::env::temp_dir().join("whisper-overlay-dictation-word-list.txt");
         std::fs::write(&path, "sand\nsend\nwas\nwere\ni\n").expect("dictation word list");
         std::env::set_var("DICTATION_WORD_LIST", &path);
         body();
         std::env::remove_var("DICTATION_WORD_LIST");
+    }
+
+    #[test]
+    fn word_list_reloads_when_the_path_changes() {
+        let _guard = lock_dictation_word_list();
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-word-list-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("sand.txt");
+        let second = dir.join("pebble.txt");
+        std::fs::write(&first, "sand\n").unwrap();
+        std::fs::write(&second, "pebble\n").unwrap();
+        std::env::set_var("DICTATION_WORD_LIST", &first);
+        assert!(with_known_words(|words| both_known_words(
+            "sand", "sand", words
+        )));
+        assert!(!with_known_words(|words| both_known_words(
+            "pebble", "pebble", words
+        )));
+        std::env::set_var("DICTATION_WORD_LIST", &second);
+        assert!(with_known_words(|words| both_known_words(
+            "pebble", "pebble", words
+        )));
+        assert!(!with_known_words(|words| both_known_words(
+            "sand", "sand", words
+        )));
+        std::env::remove_var("DICTATION_WORD_LIST");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn sand_send_file() -> LearningFile {

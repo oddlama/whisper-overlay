@@ -161,6 +161,7 @@ pub(crate) fn take_residual(pending: &mut Vec<u8>, utterance: &mut Vec<u8>) -> V
 }
 
 /// Park this flush under a new id. Only that utterance may take or drop it.
+/// Past 8 held clips, the oldest clip is deleted. Its id matches nothing else.
 pub(crate) fn offer_flushed_audio(pcm: Vec<u8>) -> u64 {
     let id = NEXT_UTTERANCE.fetch_add(1, Ordering::Relaxed);
     let mut queue = FLUSHED_AUDIO
@@ -178,14 +179,15 @@ pub(crate) fn offer_flushed_audio(pcm: Vec<u8>) -> u64 {
     id
 }
 
-/// Oldest flush that no transcript has claimed yet.
-pub(crate) fn claim_flushed_audio() -> Option<u64> {
+/// `id` when that offer is still held. A missing or already claimed id yields
+/// nothing; a newer clip is never returned in its place.
+pub(crate) fn claim_flushed_audio(id: u64) -> Option<u64> {
     let mut queue = FLUSHED_AUDIO
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let clip = queue.iter_mut().find(|clip| !clip.claimed)?;
+    let clip = queue.iter_mut().find(|clip| clip.id == id && !clip.claimed)?;
     clip.claimed = true;
-    Some(clip.id)
+    Some(id)
 }
 
 fn take_flushed_audio(id: u64) -> Vec<u8> {
@@ -1340,15 +1342,52 @@ mod tests {
         assert_eq!(grammar["preferred"], "were");
     }
 
+    fn lock_flushed_queue() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn drain_flushed() {
+        FLUSHED_AUDIO
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     #[test]
     fn discarded_clip_does_not_attach_to_a_later_utterance() {
+        let _guard = lock_flushed_queue();
+        drain_flushed();
         let first = offer_flushed_audio(vec![1, 0]);
         let second = offer_flushed_audio(vec![2, 0]);
-        assert_eq!(claim_flushed_audio(), Some(first));
-        assert_eq!(claim_flushed_audio(), Some(second));
+        assert_eq!(claim_flushed_audio(first), Some(first));
+        assert_eq!(claim_flushed_audio(second), Some(second));
         discard_flushed_audio(first);
         assert!(take_flushed_audio(first).is_empty());
         assert_eq!(take_flushed_audio(second), vec![2, 0]);
+    }
+
+    #[test]
+    fn unclaimed_offer_is_not_returned_by_a_later_claim() {
+        let _guard = lock_flushed_queue();
+        drain_flushed();
+        let orphan = offer_flushed_audio(vec![3, 0]);
+        let later = offer_flushed_audio(vec![4, 0]);
+        assert_eq!(claim_flushed_audio(later), Some(later));
+        assert_eq!(take_flushed_audio(later), vec![4, 0]);
+        // The offer that was never claimed is still its own clip.
+        assert_eq!(take_flushed_audio(orphan), vec![3, 0]);
+
+        drain_flushed();
+        let dropped = offer_flushed_audio(vec![1, 0]);
+        let mut newest = dropped;
+        for n in 2..=9 {
+            newest = offer_flushed_audio(vec![n, 0]);
+        }
+        assert_eq!(claim_flushed_audio(dropped), None);
+        assert!(take_flushed_audio(dropped).is_empty());
+        assert_eq!(claim_flushed_audio(newest), Some(newest));
+        assert_eq!(take_flushed_audio(newest), vec![9, 0]);
     }
 
     #[test]

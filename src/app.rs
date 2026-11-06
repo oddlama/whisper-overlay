@@ -10,6 +10,7 @@ use gtk::{prelude::*, CssProvider};
 use gtk_layer_shell::{Layer, LayerShell};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,7 +30,9 @@ const APP_ID: &str = "org.oddlama.whisper-overlay";
 
 #[derive(Debug)]
 pub enum UiAction {
-    ModelResult(serde_json::Value),
+    /// The second field is the id `offer_flushed_audio` returned for this
+    /// flush. Only a `result` or `flush_done` carries it. Live transcripts do not.
+    ModelResult(serde_json::Value, Option<u64>),
     Disconnected(Option<String>),
     Connecting,
     Connected,
@@ -96,6 +99,13 @@ async fn set_disconnect_status(ui_sender: &mpsc::Sender<UiAction>, message: &ser
         .send(UiAction::Disconnected(Some(text)))
         .await
         .unwrap();
+}
+
+/// Drop every offer this connection has not handed to a terminal yet.
+fn discard_offered(pending: &mut VecDeque<u64>) {
+    while let Some(id) = pending.pop_front() {
+        crate::lesson::discard_flushed_audio(id);
+    }
 }
 
 async fn handle_connection(
@@ -231,6 +241,9 @@ async fn handle_connection(
 
             let mut utterance = Vec::<u8>::new();
             let mut capture_audio = true;
+            // Ids this connection offered, in flush order. A terminal may take
+            // only the id from its own offer. A break drops whatever is left.
+            let mut pending_offers: VecDeque<u64> = VecDeque::new();
             let mut shutdown_timer: Option<JoinHandle<()>> = None;
             let mut read_message_frame = LengthDelimitedCodec::builder()
                 .length_field_offset(0) // default value
@@ -259,7 +272,16 @@ async fn handle_connection(
                                     // soon as the server sends the final result, or confirms
                                     // there is none ("flush_done", local server patch).
                                     let kind = message.get("kind");
-                                    if kind == Some(&json!("result")) || kind == Some(&json!("flush_done")) {
+                                    let terminal = kind == Some(&json!("result"))
+                                        || kind == Some(&json!("flush_done"));
+                                    // Pair this terminal with the offer from the same flush.
+                                    // Live transcripts do not take a clip.
+                                    let offered_id = if terminal {
+                                        pending_offers.pop_front()
+                                    } else {
+                                        None
+                                    };
+                                    if terminal {
                                         // If this is a result message, and we have a running shutdown timer
                                         // (i.e. we want to disconnect), we use this as the final result.
                                         if let Some(ref timer) = shutdown_timer {
@@ -269,13 +291,17 @@ async fn handle_connection(
                                             println!("Received final result for this session in time, signalling shutdown");
                                         }
                                     }
-                                    ui_sender.send(UiAction::ModelResult(message)).await.unwrap();
+                                    ui_sender
+                                        .send(UiAction::ModelResult(message, offered_id))
+                                        .await
+                                        .unwrap();
                                 } else {
                                     eprintln!("ignoring unsolicited message: {}", message.to_string());
                                 }
                             },
                             Err(e) => {
                                 eprintln!("could not receive message from socket: {:#}", e);
+                                discard_offered(&mut pending_offers);
                                 ui_sender
                                     .send(UiAction::Disconnected(Some(e.to_string())))
                                     .await
@@ -286,8 +312,10 @@ async fn handle_connection(
                     }
                     _ = shutdown_rx.changed() => {
                         println!("Ready to disconnect.");
-                        // Processing is finished
+                        // Processing is finished. A flush that never got a terminal
+                        // still holds its offer id; drop that clip before leaving.
                         shutdown_rx.mark_unchanged(); // Mark state seen
+                        discard_offered(&mut pending_offers);
                         ui_sender.send(UiAction::Disconnected(None)).await.unwrap();
                         break;
                     }
@@ -300,6 +328,7 @@ async fn handle_connection(
 
                         if let Err(e) = send_audio_data(&mut socket_write, &data).await {
                             eprintln!("could not write audio data to socket: {}", e);
+                            discard_offered(&mut pending_offers);
                             ui_sender
                                 .send(UiAction::Disconnected(Some(e.to_string())))
                                 .await
@@ -321,9 +350,13 @@ async fn handle_connection(
                                     crate::lesson::take_residual(&mut pending, &mut utterance)
                                 };
                                 capture_audio = false;
-                                crate::lesson::offer_flushed_audio(std::mem::take(&mut utterance));
+                                let offered_id = crate::lesson::offer_flushed_audio(std::mem::take(
+                                    &mut utterance,
+                                ));
+                                pending_offers.push_back(offered_id);
                                 if let Err(e) = send_audio_data(&mut socket_write, &residual).await {
                                     eprintln!("could not write audio data to socket: {}", e);
+                                    discard_offered(&mut pending_offers);
                                     ui_sender
                                         .send(UiAction::Disconnected(Some(e.to_string())))
                                         .await
@@ -335,6 +368,7 @@ async fn handle_connection(
                             // Don't disconnect immediately, instead instruct the server to flush
                             if let Err(e) = send_message(&mut socket_write, json!({"action": "flush"})).await {
                                 eprintln!("could not send flush action to socket: {}", e);
+                                discard_offered(&mut pending_offers);
                                 ui_sender
                                     .send(UiAction::Disconnected(Some(e.to_string())))
                                     .await
@@ -365,6 +399,7 @@ async fn handle_connection(
                 };
             }
 
+            discard_offered(&mut pending_offers);
             println!("Disconnecting.");
         }
 
@@ -603,16 +638,9 @@ fn build_ui(app: &Application, opts: Command) {
 
         while let Some(ui_action) = ui_receiver.recv().await {
             match ui_action {
-                UiAction::ModelResult(value) => {
-                    let terminal = value
-                        .get("kind")
-                        .and_then(|kind| kind.as_str())
-                        .is_some_and(|kind| kind == "result" || kind == "flush_done");
-                    let utterance_id = if terminal {
-                        crate::lesson::claim_flushed_audio()
-                    } else {
-                        None
-                    };
+                UiAction::ModelResult(value, offered_id) => {
+                    // Only the id from this flush's offer. A dropped id claims nothing.
+                    let utterance_id = offered_id.and_then(crate::lesson::claim_flushed_audio);
                     match serde_json::from_value::<ModelResult>(value) {
                         Ok(res) => {
                             let mut to_type = "".to_string();

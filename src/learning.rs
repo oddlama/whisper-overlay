@@ -1033,6 +1033,636 @@ fn take_pair(
     fate
 }
 
+/// One left-to-right repair of clear contractions, agreement, and a/an.
+/// Does not call a model, store a pair, or paraphrase. `None` when unchanged.
+pub(crate) fn apply_clear_grammar(text: &str) -> (String, Option<String>) {
+    let (leading, mut words) = split_grammar_words(text);
+    if words.is_empty() {
+        return (text.to_string(), None);
+    }
+    let mut edits = Vec::new();
+    fix_missing_apostrophes(&mut words, &mut edits);
+    fix_context_contractions(&mut words, &mut edits);
+    fix_their_there(&mut words, &mut edits);
+    fix_agreement(&mut words, &mut edits);
+    fix_articles(&mut words, &mut edits);
+    let corrected = join_grammar_words(&leading, &words);
+    (corrected, grammar_note(&edits))
+}
+
+struct GrammarWord {
+    prefix: String,
+    core: String,
+    suffix: String,
+    trail: String,
+}
+
+fn split_grammar_words(text: &str) -> (String, Vec<GrammarWord>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    let mut leading = String::new();
+    while index < chars.len() && chars[index].is_whitespace() {
+        leading.push(chars[index]);
+        index += 1;
+    }
+    let mut words = Vec::new();
+    while index < chars.len() {
+        let start = index;
+        while index < chars.len() && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        let raw: String = chars[start..index].iter().collect();
+        let mut trail = String::new();
+        while index < chars.len() && chars[index].is_whitespace() {
+            trail.push(chars[index]);
+            index += 1;
+        }
+        let (prefix, core, suffix) = split_letter_core(&raw);
+        words.push(GrammarWord {
+            prefix,
+            core,
+            suffix,
+            trail,
+        });
+    }
+    (leading, words)
+}
+
+/// Letters plus apostrophes. Other characters stay in the prefix or suffix.
+fn split_letter_core(raw: &str) -> (String, String, String) {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut start = 0;
+    while start < chars.len() && !is_core_char(chars[start]) {
+        start += 1;
+    }
+    let mut end = start;
+    while end < chars.len() && is_core_char(chars[end]) {
+        end += 1;
+    }
+    (
+        chars[..start].iter().collect(),
+        chars[start..end].iter().collect(),
+        chars[end..].iter().collect(),
+    )
+}
+
+fn is_core_char(c: char) -> bool {
+    c.is_alphabetic() || c == '\''
+}
+
+fn join_grammar_words(leading: &str, words: &[GrammarWord]) -> String {
+    let mut out = String::with_capacity(leading.len());
+    out.push_str(leading);
+    for word in words {
+        out.push_str(&word.prefix);
+        out.push_str(&word.core);
+        out.push_str(&word.suffix);
+        out.push_str(&word.trail);
+    }
+    out
+}
+
+fn grammar_note(edits: &[(String, String)]) -> Option<String> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (from, to) in edits.iter().take(3) {
+        parts.push(format!("{from} → {to}."));
+    }
+    let mut note = parts.join(" ");
+    let extra = edits.len().saturating_sub(3);
+    if extra > 0 {
+        note.push_str(&format!(" and {extra} more."));
+    }
+    Some(note)
+}
+
+fn push_core_edit(word: &mut GrammarWord, cased: String, edits: &mut Vec<(String, String)>) {
+    if word.core == cased {
+        return;
+    }
+    edits.push((word.core.to_lowercase(), cased.to_lowercase()));
+    word.core = cased;
+}
+
+fn apply_first_cap(original: &str, replacement: &str) -> String {
+    let mut chars = replacement.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let upper = original.chars().next().is_some_and(|c| c.is_uppercase());
+    let first = if upper {
+        first.to_ascii_uppercase()
+    } else {
+        first.to_ascii_lowercase()
+    };
+    format!("{first}{}", chars.as_str())
+}
+
+fn missing_apostrophe(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        "thats" => "that's",
+        "whats" => "what's",
+        "wheres" => "where's",
+        "whos" => "who's",
+        "hows" => "how's",
+        "heres" => "here's",
+        "theres" => "there's",
+        "isnt" => "isn't",
+        "arent" => "aren't",
+        "wasnt" => "wasn't",
+        "werent" => "weren't",
+        "hasnt" => "hasn't",
+        "havent" => "haven't",
+        "hadnt" => "hadn't",
+        "doesnt" => "doesn't",
+        "dont" => "don't",
+        "didnt" => "didn't",
+        "wont" => "won't",
+        "cant" => "can't",
+        "couldnt" => "couldn't",
+        "wouldnt" => "wouldn't",
+        "shouldnt" => "shouldn't",
+        "mustnt" => "mustn't",
+        "youre" => "you're",
+        "youve" => "you've",
+        "youll" => "you'll",
+        "youd" => "you'd",
+        "theyre" => "they're",
+        "theyve" => "they've",
+        "theyll" => "they'll",
+        "theyd" => "they'd",
+        "hed" => "he'd",
+        "shed" => "she'd",
+        "weve" => "we've",
+        "im" => "i'm",
+        "ive" => "i've",
+        _ => return None,
+    })
+}
+
+fn fix_missing_apostrophes(words: &mut [GrammarWord], edits: &mut Vec<(String, String)>) {
+    for word in words.iter_mut() {
+        let lower = word.core.to_lowercase();
+        if lower.contains('\'') {
+            continue;
+        }
+        let Some(replacement) = missing_apostrophe(&lower) else {
+            continue;
+        };
+        push_core_edit(word, apply_first_cap(&word.core, replacement), edits);
+    }
+}
+
+fn its_predicate(next: &str) -> bool {
+    matches!(
+        next,
+        "a" | "an"
+            | "the"
+            | "not"
+            | "been"
+            | "being"
+            | "going"
+            | "gonna"
+            | "just"
+            | "so"
+            | "too"
+            | "really"
+            | "very"
+            | "only"
+            | "still"
+            | "already"
+            | "never"
+            | "always"
+            | "my"
+            | "your"
+            | "his"
+            | "her"
+            | "their"
+            | "our"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "here"
+            | "there"
+            | "time"
+            | "like"
+            | "about"
+            | "ready"
+            | "sure"
+            | "right"
+            | "wrong"
+            | "good"
+            | "bad"
+            | "fine"
+            | "done"
+            | "hard"
+            | "easy"
+            | "true"
+            | "false"
+    )
+}
+
+fn lets_verb(next: &str) -> bool {
+    matches!(
+        next,
+        "go" | "see"
+            | "try"
+            | "make"
+            | "get"
+            | "do"
+            | "not"
+            | "just"
+            | "be"
+            | "start"
+            | "stop"
+            | "look"
+            | "check"
+            | "wait"
+            | "say"
+            | "take"
+            | "put"
+            | "keep"
+            | "call"
+            | "ask"
+            | "run"
+            | "move"
+            | "talk"
+            | "think"
+            | "hope"
+            | "assume"
+            | "use"
+    )
+}
+
+fn fix_context_contractions(words: &mut [GrammarWord], edits: &mut Vec<(String, String)>) {
+    for index in 0..words.len() {
+        let Some(next) = words.get(index + 1).map(|word| word.core.to_lowercase()) else {
+            continue;
+        };
+        let lower = words[index].core.to_lowercase();
+        let cased = match lower.as_str() {
+            "its" if its_predicate(&next) => apply_first_cap(&words[index].core, "it's"),
+            "lets" if lets_verb(&next) => apply_first_cap(&words[index].core, "let's"),
+            "ill" if lets_verb(&next) => "I'll".to_string(),
+            _ => continue,
+        };
+        push_core_edit(&mut words[index], cased, edits);
+    }
+}
+
+fn is_copula(next: &str) -> bool {
+    matches!(
+        next,
+        "is" | "are" | "was" | "were" | "isn't" | "aren't"
+    )
+}
+
+fn is_determiner(next: &str) -> bool {
+    matches!(
+        next,
+        "a" | "an" | "the" | "this" | "that" | "these" | "those" | "my" | "your" | "his" | "her"
+            | "our" | "their"
+    )
+}
+
+fn fix_their_there(words: &mut [GrammarWord], edits: &mut Vec<(String, String)>) {
+    for index in 0..words.len() {
+        let Some(next) = words.get(index + 1).map(|word| word.core.to_lowercase()) else {
+            continue;
+        };
+        let lower = words[index].core.to_lowercase();
+        let replacement = if lower == "their" && matches!(next.as_str(), "going" | "gonna") {
+            "they're"
+        } else if lower == "their" && is_copula(&next) {
+            "there"
+        } else if lower == "there" && matches!(next.as_str(), "going" | "gonna" | "not") {
+            "they're"
+        } else if (lower == "they're" || lower == "there") && takes_their(&next) {
+            "their"
+        } else {
+            continue;
+        };
+        let cased = apply_first_cap(&words[index].core, replacement);
+        push_core_edit(&mut words[index], cased, edits);
+    }
+}
+
+fn takes_their(next: &str) -> bool {
+    !next.is_empty()
+        && !is_determiner(next)
+        && !is_copula(next)
+        && !its_predicate(next)
+        && !next.ends_with("ing")
+}
+
+fn singular_verb(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "are" => "is",
+        "aren't" => "isn't",
+        "don't" => "doesn't",
+        "have" => "has",
+        "were" => "was",
+        "weren't" => "wasn't",
+        _ => return None,
+    })
+}
+
+fn plural_verb(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "is" => "are",
+        "isn't" => "aren't",
+        "doesn't" => "don't",
+        "has" => "have",
+        "was" => "were",
+        "wasn't" => "weren't",
+        _ => return None,
+    })
+}
+
+fn is_complement_or_clause(word: &str) -> bool {
+    matches!(
+        word,
+        "and" | "but"
+            | "or"
+            | "so"
+            | "because"
+            | "if"
+            | "when"
+            | "while"
+            | "although"
+            | "though"
+            | "know"
+            | "knows"
+            | "think"
+            | "thinks"
+            | "said"
+            | "say"
+            | "says"
+            | "mean"
+            | "means"
+            | "guess"
+            | "guesses"
+            | "hope"
+            | "hopes"
+            | "believe"
+            | "believes"
+            | "sure"
+            | "remember"
+            | "remembers"
+            | "see"
+            | "sees"
+            | "saw"
+            | "heard"
+            | "feel"
+            | "feels"
+            | "felt"
+            | "wish"
+            | "wishes"
+            | "want"
+            | "wants"
+            | "need"
+            | "needs"
+            | "seem"
+            | "seems"
+            | "let"
+            | "lets"
+    )
+}
+
+fn is_noun_determiner(word: &str) -> bool {
+    matches!(
+        word,
+        "the" | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "my"
+            | "your"
+            | "his"
+            | "her"
+            | "our"
+            | "their"
+            | "its"
+            | "some"
+            | "any"
+            | "every"
+            | "each"
+            | "both"
+            | "few"
+            | "many"
+            | "several"
+    )
+}
+
+fn looks_like_simple_noun(word: &str) -> bool {
+    !word.is_empty()
+        && word.chars().all(|c| c.is_alphabetic() || c == '\'')
+        && !is_noun_determiner(word)
+        && !is_complement_or_clause(word)
+        && !matches!(
+            word,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "be"
+                | "been"
+                | "being"
+                | "am"
+                | "not"
+                | "do"
+                | "does"
+                | "did"
+                | "have"
+                | "has"
+                | "had"
+                | "i"
+                | "he"
+                | "she"
+                | "it"
+                | "we"
+                | "they"
+                | "you"
+                | "a"
+                | "an"
+        )
+}
+
+fn is_plural_antecedent(word: &str) -> bool {
+    if is_complement_or_clause(word) {
+        return false;
+    }
+    if matches!(
+        word,
+        "people" | "children" | "men" | "women" | "mice" | "teeth" | "feet" | "geese" | "oxen"
+    ) {
+        return true;
+    }
+    if matches!(
+        word,
+        "this" | "is" | "was" | "his" | "as" | "us" | "has" | "does" | "news" | "series"
+            | "species" | "plus" | "bus" | "gas" | "says" | "means"
+    ) {
+        return false;
+    }
+    word.ends_with('s') && !word.ends_with("ss")
+}
+
+/// `were` after `if`, `wish`, or `as` is subjunctive. A determiner may sit between.
+fn agreement_blocked(words: &[GrammarWord], index: usize, verb: &str) -> bool {
+    if !matches!(verb, "were" | "weren't") {
+        return false;
+    }
+    let mut look = index;
+    if look > 0 {
+        let before = words[look - 1].core.to_lowercase();
+        if is_noun_determiner(&before) && look >= 2 {
+            look -= 1;
+        }
+    }
+    if look == 0 {
+        return false;
+    }
+    matches!(
+        words[look - 1].core.to_lowercase().as_str(),
+        "if" | "wish" | "as"
+    )
+}
+
+fn fix_agreement(words: &mut Vec<GrammarWord>, edits: &mut Vec<(String, String)>) {
+    let mut index = 0;
+    while index + 1 < words.len() {
+        let subject = words[index].core.to_lowercase();
+        let verb = words[index + 1].core.to_lowercase();
+        let prev = if index == 0 {
+            None
+        } else {
+            Some(words[index - 1].core.to_lowercase())
+        };
+        if subject.is_empty() || verb.is_empty() {
+            index += 1;
+            continue;
+        }
+        if agreement_blocked(words, index, &verb) {
+            index += 1;
+            continue;
+        }
+        if subject == "i" {
+            match verb.as_str() {
+                "is" | "are" => {
+                    let cased = apply_first_cap(&words[index + 1].core, "am");
+                    push_core_edit(&mut words[index + 1], cased, edits);
+                }
+                "isn't" | "aren't" => expand_im_not(words, index + 1, edits),
+                "doesn't" => {
+                    let cased = apply_first_cap(&words[index + 1].core, "don't");
+                    push_core_edit(&mut words[index + 1], cased, edits);
+                }
+                "were" => {
+                    let cased = apply_first_cap(&words[index + 1].core, "was");
+                    push_core_edit(&mut words[index + 1], cased, edits);
+                }
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+        let plural = if subject == "that" {
+            prev.as_deref().is_some_and(is_plural_antecedent)
+        } else if matches!(subject.as_str(), "we" | "they" | "these" | "those" | "you") {
+            true
+        } else {
+            is_plural_antecedent(&subject)
+        };
+        let singular = if matches!(subject.as_str(), "he" | "she" | "it" | "this" | "that") {
+            true
+        } else {
+            !plural
+                && prev.as_deref().is_some_and(is_noun_determiner)
+                && looks_like_simple_noun(&subject)
+        };
+        let mapped = if plural {
+            plural_verb(&verb)
+        } else if singular {
+            singular_verb(&verb)
+        } else {
+            None
+        };
+        if let Some(replacement) = mapped {
+            let cased = apply_first_cap(&words[index + 1].core, replacement);
+            push_core_edit(&mut words[index + 1], cased, edits);
+        }
+        index += 1;
+    }
+}
+
+fn expand_im_not(words: &mut Vec<GrammarWord>, index: usize, edits: &mut Vec<(String, String)>) {
+    let from = words[index].core.to_lowercase();
+    edits.push((from, "I'm not".to_string()));
+    let suffix = std::mem::take(&mut words[index].suffix);
+    let trail = std::mem::take(&mut words[index].trail);
+    words[index].core = "I'm".to_string();
+    words[index].trail = " ".to_string();
+    words.insert(
+        index + 1,
+        GrammarWord {
+            prefix: String::new(),
+            core: "not".to_string(),
+            suffix,
+            trail,
+        },
+    );
+}
+
+fn fix_articles(words: &mut [GrammarWord], edits: &mut Vec<(String, String)>) {
+    for index in 0..words.len() {
+        let lower = words[index].core.to_lowercase();
+        if lower != "a" && lower != "an" {
+            continue;
+        }
+        let Some(next_raw) = words.get(index + 1).map(|word| {
+            format!("{}{}{}", word.prefix, word.core, word.suffix)
+        }) else {
+            continue;
+        };
+        if next_raw.is_empty() || starts_with_digit(&next_raw) || words[index + 1].core.is_empty()
+        {
+            continue;
+        }
+        let next = words[index + 1].core.to_lowercase();
+        let article = article_for(&next);
+        let cased = apply_first_cap(&words[index].core, article);
+        push_core_edit(&mut words[index], cased, edits);
+    }
+}
+
+fn starts_with_digit(raw: &str) -> bool {
+    raw.chars()
+        .find(|c| c.is_alphanumeric())
+        .is_some_and(|c| c.is_ascii_digit())
+}
+
+fn article_for(next: &str) -> &'static str {
+    if matches!(next, "hour" | "honest" | "honor" | "honour" | "heir") {
+        return "an";
+    }
+    if matches!(next, "one" | "once")
+        || next.starts_with("uni")
+        || next.starts_with("use")
+        || next.starts_with("euro")
+    {
+        return "a";
+    }
+    match next.chars().next() {
+        Some(c) if matches!(c, 'a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
+    }
+}
+
 /// Deterministic punctuation and capitalization, then the judge's grammar
 /// messages. The first problem wins. Nothing here is stored as a pair.
 pub(crate) fn sent_line_finding(sent: &str, judge_grammar: &[String]) -> Option<String> {
@@ -1774,5 +2404,79 @@ mod tests {
                 None
             );
         });
+    }
+
+    #[test]
+    fn clear_grammar_thats_is_contraction() {
+        let (text, _) = apply_clear_grammar("thats the problem");
+        assert_eq!(text, "that's the problem");
+        let (kept, note) = apply_clear_grammar("that is the problem");
+        assert_eq!(kept, "that is the problem");
+        assert!(note.is_none());
+        let (capped, _) = apply_clear_grammar("Thats,");
+        assert_eq!(capped, "That's,");
+    }
+
+    #[test]
+    fn clear_grammar_subject_not_complement() {
+        let (text, _) = apply_clear_grammar("that arent the problems");
+        assert_eq!(text, "that isn't the problems");
+        let (text, _) = apply_clear_grammar("those isn't the problem");
+        assert_eq!(text, "those aren't the problem");
+        let (text, _) = apply_clear_grammar("those aren't the problems");
+        assert_eq!(text, "those aren't the problems");
+        let (text, _) = apply_clear_grammar("that isn't the problem");
+        assert_eq!(text, "that isn't the problem");
+    }
+
+    #[test]
+    fn clear_grammar_relative_nearest_noun() {
+        let (text, _) = apply_clear_grammar("the files that isn't uploading");
+        assert_eq!(text, "the files that aren't uploading");
+        let (text, _) = apply_clear_grammar("the file that aren't uploading");
+        assert_eq!(text, "the file that isn't uploading");
+        let (text, _) = apply_clear_grammar("if it were true");
+        assert_eq!(text, "if it were true");
+        let (text, _) = apply_clear_grammar("he knows that isn't ready");
+        assert_eq!(text, "he knows that isn't ready");
+        let (text, _) = apply_clear_grammar("the files is broken");
+        assert_eq!(text, "the files are broken");
+        let (text, _) = apply_clear_grammar("the file are broken");
+        assert_eq!(text, "the file is broken");
+        let (text, _) = apply_clear_grammar("if the file were ready");
+        assert_eq!(text, "if the file were ready");
+    }
+
+    #[test]
+    fn clear_grammar_its_their_anan() {
+        let (text, _) = apply_clear_grammar("its the bug");
+        assert_eq!(text, "it's the bug");
+        let (text, _) = apply_clear_grammar("its name");
+        assert_eq!(text, "its name");
+        let (text, _) = apply_clear_grammar("their is a bug");
+        assert_eq!(text, "there is a bug");
+        let (text, _) = apply_clear_grammar("there going home");
+        assert_eq!(text, "they're going home");
+        let (text, _) = apply_clear_grammar("a apple");
+        assert_eq!(text, "an apple");
+        let (text, _) = apply_clear_grammar("an bug");
+        assert_eq!(text, "a bug");
+    }
+
+    #[test]
+    fn clear_grammar_short_line_and_hedge() {
+        let (text, _) = apply_clear_grammar("thats");
+        assert_eq!(text, "that's");
+        let (text, _) = apply_clear_grammar("maybe thats fine");
+        assert_eq!(text, "maybe that's fine");
+    }
+
+    #[test]
+    fn clear_grammar_note_names_the_edit() {
+        let (_, note) = apply_clear_grammar("thats the problem");
+        let note = note.expect("edit note");
+        assert!(note.contains("thats → that's"));
+        let (_, note) = apply_clear_grammar("that's the problem");
+        assert!(note.is_none());
     }
 }

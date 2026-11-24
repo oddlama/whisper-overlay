@@ -21,7 +21,7 @@ use crate::learning::{
 
 /// At most this many hearing clips. A clip is `stem.wav` plus `stem.json`, deleted together.
 const HEARING_CLIP_CAP: usize = 200;
-const JUDGE_SYSTEM: &str = r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line."#;
+const JUDGE_SYSTEM: &str = r#"You compare a dictated line with the line the speaker sent. Return JSON only: {"pairs":[{"original":"","preferred":"","type":"spelling"}],"grammar":[{"message":""}]}. type is spelling, grammar, or capitalization. pairs are mishearings, not rewrites. grammar lists problems in the sent line. Do not rewrite the line. If a clear agreement or contraction error remains, name it; still do not rewrite."#;
 
 /// One flushed capture, kept until the utterance that produced it opens a lesson or is dropped.
 struct HeldClip {
@@ -252,6 +252,8 @@ pub(crate) struct ObservedDictation {
     heard: String,
     utterance_id: Option<u64>,
     session_id: u64,
+    /// Clear-grammar note already applied to the typed line. Not typed again.
+    applied_note: Option<String>,
 }
 
 pub(crate) fn register_status_ui(sender: mpsc::Sender<UiAction>) {
@@ -273,6 +275,7 @@ pub(crate) fn observe_typed(
     heard: &str,
     utterance_id: Option<u64>,
     session_id: u64,
+    applied_note: Option<String>,
 ) {
     if payload.is_empty() {
         if let Some(id) = utterance_id {
@@ -285,6 +288,7 @@ pub(crate) fn observe_typed(
         heard: heard.to_string(),
         utterance_id,
         session_id,
+        applied_note,
     };
     if tx.send(note).is_err() {
         if let Some(id) = utterance_id {
@@ -409,6 +413,7 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
     let session_id = payload.session_id;
     let preview_text = typed.clone();
     let preview_heard = heard.clone();
+    let applied_note = payload.applied_note;
     lessons.push(PendingLesson {
         typed,
         heard,
@@ -419,7 +424,7 @@ async fn push_lesson(lessons: &mut Vec<PendingLesson>, payload: ObservedDictatio
         session_id,
     });
     crate::runtime().spawn(async move {
-        preview_grammar(session_id, preview_text, preview_heard).await;
+        preview_grammar(session_id, preview_text, preview_heard, applied_note).await;
     });
 }
 
@@ -1388,16 +1393,28 @@ struct ReplacementNotice {
 
 /// Grammar finding, then the replacement. `None` when both are empty.
 /// A grammar finding that does not end with `.`, `!`, or `?` gains a period.
-fn notice_line(grammar: Option<&str>, replacement: Option<ReplacementNotice>) -> Option<String> {
+fn notice_line(
+    grammar: Option<&str>,
+    replacement: Option<ReplacementNotice>,
+    applied_note: Option<&str>,
+) -> Option<String> {
     let grammar = grammar.map(str::trim).filter(|text| !text.is_empty());
     let replacement = replacement.as_ref().and_then(replacement_phrase);
-    match (grammar, replacement) {
-        (None, None) => None,
-        (Some(grammar), None) => Some(closed_sentence(grammar)),
-        (None, Some(replacement)) => Some(replacement),
-        (Some(grammar), Some(replacement)) => {
-            Some(format!("{} {replacement}", closed_sentence(grammar)))
-        }
+    let applied = applied_note.map(str::trim).filter(|text| !text.is_empty());
+    let mut parts = Vec::new();
+    if let Some(grammar) = grammar {
+        parts.push(closed_sentence(grammar));
+    }
+    if let Some(replacement) = replacement {
+        parts.push(replacement);
+    }
+    if let Some(applied) = applied {
+        parts.push(applied.to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
     }
 }
 
@@ -1406,11 +1423,13 @@ fn notice_line(grammar: Option<&str>, replacement: Option<ReplacementNotice>) ->
 fn immediate_notice(
     deterministic: Option<&str>,
     replacement: Option<&ReplacementNotice>,
+    applied_note: Option<&str>,
 ) -> Option<String> {
-    if deterministic.is_none() && replacement.is_none() {
+    let applied = applied_note.map(str::trim).filter(|text| !text.is_empty());
+    if deterministic.is_none() && replacement.is_none() && applied.is_none() {
         return None;
     }
-    notice_line(deterministic, replacement.cloned())
+    notice_line(deterministic, replacement.cloned(), applied)
 }
 
 fn closed_sentence(grammar: &str) -> String {
@@ -1495,12 +1514,14 @@ fn preview_branch(
     open: bool,
     deterministic: Option<&str>,
     replacement: Option<&ReplacementNotice>,
+    applied_note: Option<&str>,
 ) -> PreviewBranch {
+    let noted = applied_note.is_some_and(|note| !note.trim().is_empty());
     if !open {
         PreviewBranch::Closed
     } else if deterministic.is_some() {
         PreviewBranch::Deterministic
-    } else if replacement.is_some() {
+    } else if replacement.is_some() || noted {
         PreviewBranch::ReplacementThenJudge
     } else {
         PreviewBranch::WaitForJudge
@@ -1516,24 +1537,33 @@ fn publish_after_judge(had_replacement: bool, grammar: Option<&str>) -> bool {
 /// that line. The replacement is named from the heard line, before it was replaced.
 /// A known replacement is shown before the judge. A later grammar sentence starts
 /// a new hold. A deterministic finding does not wait for the judge.
-async fn preview_grammar(session_id: u64, typed: String, heard: String) {
+async fn preview_grammar(
+    session_id: u64,
+    typed: String,
+    heard: String,
+    applied_note: Option<String>,
+) {
     let replacement = first_replacement(&heard);
     let deterministic = sent_line_finding(&typed, &[]);
+    let note = applied_note.as_deref();
     match preview_branch(
         preview_is_open(session_id),
         deterministic.as_deref(),
         replacement.as_ref(),
+        note,
     ) {
         PreviewBranch::Closed => return,
         PreviewBranch::Deterministic => {
-            if let Some(message) = immediate_notice(deterministic.as_deref(), replacement.as_ref())
+            if let Some(message) =
+                immediate_notice(deterministic.as_deref(), replacement.as_ref(), note)
             {
                 show_for_reading(session_id, message).await;
             }
             return;
         }
         PreviewBranch::ReplacementThenJudge => {
-            if let Some(message) = immediate_notice(deterministic.as_deref(), replacement.as_ref())
+            if let Some(message) =
+                immediate_notice(deterministic.as_deref(), replacement.as_ref(), note)
             {
                 show_for_reading(session_id, message).await;
             }
@@ -1549,18 +1579,20 @@ async fn preview_grammar(session_id: u64, typed: String, heard: String) {
     }
     let grammar =
         sent_line_finding(&typed, &judge.grammar).filter(|message| !message.trim().is_empty());
-    if !publish_after_judge(replacement.is_some(), grammar.as_deref()) {
+    let keep_note = note.is_some_and(|text| !text.trim().is_empty());
+    if !publish_after_judge(replacement.is_some() || keep_note, grammar.as_deref()) {
         return;
     }
-    show_notice(session_id, grammar.as_deref(), replacement).await;
+    show_notice(session_id, grammar.as_deref(), replacement, note).await;
 }
 
 async fn show_notice(
     session_id: u64,
     grammar: Option<&str>,
     replacement: Option<ReplacementNotice>,
+    applied_note: Option<&str>,
 ) {
-    if let Some(message) = notice_line(grammar, replacement) {
+    if let Some(message) = notice_line(grammar, replacement, applied_note) {
         show_for_reading(session_id, message).await;
     }
 }
@@ -1678,7 +1710,7 @@ mod tests {
             prev: "the".into(),
         };
         assert_eq!(
-            notice_line(None, Some(after_the)).as_deref(),
+            notice_line(None, Some(after_the), None).as_deref(),
             Some("sand → send, after \"the\"")
         );
         let no_neighbor = ReplacementNotice {
@@ -1687,7 +1719,7 @@ mod tests {
             prev: String::new(),
         };
         assert_eq!(
-            notice_line(None, Some(no_neighbor)).as_deref(),
+            notice_line(None, Some(no_neighbor), None).as_deref(),
             Some("Grock → Grok")
         );
     }
@@ -1715,29 +1747,42 @@ mod tests {
         };
         let finding = Some("Missing space after comma");
         assert_eq!(
-            preview_branch(true, finding, None),
+            preview_branch(true, finding, None, None),
             PreviewBranch::Deterministic
         );
-        assert!(immediate_notice(finding, None).is_some());
+        assert!(immediate_notice(finding, None, None).is_some());
         assert_eq!(
-            preview_branch(true, None, Some(&replacement)),
+            preview_branch(true, None, Some(&replacement), None),
             PreviewBranch::ReplacementThenJudge
         );
-        assert!(immediate_notice(None, Some(&replacement)).is_some());
+        assert!(immediate_notice(None, Some(&replacement), None).is_some());
         assert!(publish_after_judge(true, Some("they was")));
         assert!(!publish_after_judge(true, None));
         assert_eq!(
-            preview_branch(true, None, None),
+            preview_branch(true, None, None, None),
             PreviewBranch::WaitForJudge
         );
-        assert!(immediate_notice(None, None).is_none());
+        assert!(immediate_notice(None, None, None).is_none());
         assert_eq!(
-            preview_branch(false, finding, Some(&replacement)),
+            preview_branch(false, finding, Some(&replacement), None),
             PreviewBranch::Closed
         );
         assert_eq!(
-            preview_branch(true, finding, Some(&replacement)),
+            preview_branch(true, finding, Some(&replacement), None),
             PreviewBranch::Deterministic
+        );
+    }
+
+    #[test]
+    fn clear_grammar_note_shows_without_a_finding() {
+        let note = Some("thats → that's.");
+        assert_ne!(
+            preview_branch(true, None, None, note),
+            PreviewBranch::Deterministic
+        );
+        assert_eq!(
+            notice_line(None, None, note).as_deref(),
+            Some("thats → that's.")
         );
     }
 
@@ -1759,34 +1804,35 @@ mod tests {
             notice_line(
                 Some("Use \"have\" not \"of\" after modal verbs"),
                 Some(replacement),
+                None,
             )
             .as_deref(),
             Some("Use \"have\" not \"of\" after modal verbs. sand → send, after \"the\"")
         );
         assert_eq!(
-            notice_line(Some("Use \"have\" not \"of\" after modal verbs"), None).as_deref(),
+            notice_line(Some("Use \"have\" not \"of\" after modal verbs"), None, None).as_deref(),
             Some("Use \"have\" not \"of\" after modal verbs.")
         );
         assert_eq!(
-            notice_line(Some("Already done."), None).as_deref(),
+            notice_line(Some("Already done."), None, None).as_deref(),
             Some("Already done.")
         );
         assert_eq!(
-            notice_line(Some("Really?"), None).as_deref(),
+            notice_line(Some("Really?"), None, None).as_deref(),
             Some("Really?")
         );
-        assert_eq!(notice_line(Some("Stop!"), None).as_deref(), Some("Stop!"));
+        assert_eq!(notice_line(Some("Stop!"), None, None).as_deref(), Some("Stop!"));
         let alone = ReplacementNotice {
             original: "sand".into(),
             surface: "send".into(),
             prev: "the".into(),
         };
         assert_eq!(
-            notice_line(None, Some(alone)).as_deref(),
+            notice_line(None, Some(alone), None).as_deref(),
             Some("sand → send, after \"the\"")
         );
-        assert_eq!(notice_line(None, None), None);
-        assert_eq!(notice_line(Some("   "), None), None);
+        assert_eq!(notice_line(None, None, None), None);
+        assert_eq!(notice_line(Some("   "), None, None), None);
     }
 
     #[test]
@@ -1798,6 +1844,7 @@ mod tests {
                 surface: "send".into(),
                 prev: "the".into(),
             }),
+            None,
         )
         .expect("short replacement line");
         assert_eq!(line, "sand → send, after \"the\"");
@@ -1812,14 +1859,14 @@ mod tests {
             prev: "the".into(),
         };
         assert_eq!(
-            notice_line(None, Some(replacement.clone())).as_deref(),
+            notice_line(None, Some(replacement.clone()), None).as_deref(),
             Some("sand → send, after \"the\"")
         );
         assert_eq!(
-            immediate_notice(None, Some(&replacement)).as_deref(),
+            immediate_notice(None, Some(&replacement), None).as_deref(),
             Some("sand → send, after \"the\"")
         );
-        assert!(immediate_notice(None, None).is_none());
+        assert!(immediate_notice(None, None, None).is_none());
     }
 
     #[test]
@@ -1845,7 +1892,7 @@ mod tests {
         assert_eq!(heard.surface, "send");
         assert_eq!(heard.prev, "the");
         assert_eq!(
-            notice_line(None, Some(heard)).as_deref(),
+            notice_line(None, Some(heard), None).as_deref(),
             Some("sand → send, after \"the\"")
         );
         assert!(replacement_applied("prior to the send.", &file).is_none());

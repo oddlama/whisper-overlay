@@ -21,7 +21,8 @@ Rules:\n\
 3. Delete only fillers (um, uh) and a false start the speaker replaced. Keep hedges and the way they phrased it. Do not shorten or paraphrase.\n\
 4. Repair a word that is nonsense in context, or a sound-alike of a glossary term. Do not invent names, places, numbers, or facts.\n\
 5. A question stays a question. Do not answer, explain, or refuse it.\n\
-6. Output only the corrected transcript. No tags, no preamble.";
+6. Output only the corrected transcript. No tags, no preamble.\n\
+7. Fix a clear contraction or agreement error in place; do not paraphrase; do not expand that's.";
 
 /// Opt-in pass. Only used after a spoken cue, stripped before this prompt runs.
 const ANSWER_RULES: &str = "You answer a question the speaker dictated. The question is inside <question> tags and may contain speech-recognition errors. Repair obvious mis-hearings, then answer.\n\
@@ -31,7 +32,7 @@ If you are not sure, say so in one sentence. Do not invent commands, flags, or f
 /// Few-shot pairs. A bare instruction is not enough: bonsai-8b leaves obvious
 /// mishears untouched, and it answers a question it was told only to punctuate,
 /// unless it has seen both edit distances.
-const PUNCTUATE_SHOTS: [(&str, &str); 10] = [
+const PUNCTUATE_SHOTS: [(&str, &str); 11] = [
     (
         "<transcript>so i opened the term in all and ran get status on the mane branch but it through an heir about detached head</transcript>",
         "So I opened the terminal and ran git status on the main branch, but it threw an error about detached HEAD.",
@@ -71,6 +72,10 @@ const PUNCTUATE_SHOTS: [(&str, &str); 10] = [
     (
         "<transcript>i ended up talking with him for a little while he stopped by just to visit it was a nice chat</transcript>",
         "I ended up talking with him for a little while. He stopped by just to visit. It was a nice chat.",
+    ),
+    (
+        "<transcript>thats not the files that is broken and its their problem</transcript>",
+        "That's not the files that are broken, and it's their problem.",
     ),
 ];
 
@@ -369,13 +374,14 @@ pub fn spawn_virtual_keyboard(
             let learned =
                 crate::learning::load_learning_file(&crate::learning::learning_file_path());
             // Contextual surface, else the global pattern. One replacement.
-            let refined_text = crate::learning::apply_token_surfaces(&heard, &learned);
+            let with_surfaces = crate::learning::apply_token_surfaces(&heard, &learned);
+            let (corrected, applied_note) = crate::learning::apply_clear_grammar(&with_surfaces);
 
             // Show the refined text while it is being typed, so the user can see
             // what the LLM did without an extra keypress standing between
             // dictation and insertion.
             let _ = ui_sender
-                .send(UiAction::Refined(session_id, refined_text.clone()))
+                .send(UiAction::Refined(session_id, corrected.clone()))
                 .await;
 
             // Aim the text at the window the dictation was started from, then
@@ -384,14 +390,14 @@ pub fn spawn_virtual_keyboard(
             let previous = focused_window_id();
             let aim = aim_at_target(target, previous);
 
-            store_in_clipboard_history(&refined_text);
+            store_in_clipboard_history(&corrected);
 
             // Voice Notes is the only surface where stopping dictation also
             // sends the line. Enter is queued immediately after the characters
             // so it cannot land in a different window if focus is handed back.
             let submit = wants_agent_submit(aim, target);
             // Tokens were already replaced. Empty patterns skip a second apply.
-            let payload = prepare_payload(&refined_text, &[], submit);
+            let payload = prepare_payload(&corrected, &[], submit);
 
             match aim {
                 Aim::Untargeted | Aim::Landed if payload.is_empty() => {
@@ -403,6 +409,7 @@ pub fn spawn_virtual_keyboard(
                     type_then_learn(
                         &payload,
                         &heard,
+                        applied_note.clone(),
                         submit,
                         utterance_id,
                         session_id,
@@ -413,6 +420,7 @@ pub fn spawn_virtual_keyboard(
                     type_then_learn(
                         &payload,
                         &heard,
+                        applied_note,
                         submit,
                         utterance_id,
                         session_id,
@@ -437,8 +445,8 @@ pub fn spawn_virtual_keyboard(
                 // so put it on the clipboard instead and say so.
                 Aim::Missed => {
                     eprintln!("could not reach the target window; text left on the clipboard");
-                    copy_to_clipboard(&refined_text);
-                    notify_clipboard_fallback(&refined_text);
+                    copy_to_clipboard(&corrected);
+                    notify_clipboard_fallback(&corrected);
                     drop_utterance_audio(utterance_id);
                 }
             }
@@ -700,6 +708,7 @@ fn drop_utterance_audio(utterance_id: Option<u64>) {
 fn type_then_learn(
     payload: &str,
     heard: &str,
+    applied_note: Option<String>,
     submit: bool,
     utterance_id: Option<u64>,
     session_id: u64,
@@ -719,7 +728,7 @@ fn type_then_learn(
         return;
     }
     let tx = lesson_tx.get_or_insert_with(crate::lesson::spawn_lesson_watcher);
-    crate::lesson::observe_typed(tx, payload, heard, utterance_id, session_id);
+    crate::lesson::observe_typed(tx, payload, heard, utterance_id, session_id, applied_note);
 }
 
 /// Types the refined text into whatever window has focus.

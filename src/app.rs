@@ -50,8 +50,8 @@ pub enum UiAction {
     /// Grammar finding for `session`. Dropped when that dictation is no longer current,
     /// so a late judge result does not replace the next transcript or raise the window.
     StatusMessage(u64, String),
-    /// Refined text is staged and waiting for the next hotkey press to paste it.
-    Refined(u64, String),
+    /// Final ASR plain (trimmed, pre-Bonsai) and corrected text shown while typing.
+    Refined(u64, String, String),
 }
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -626,6 +626,7 @@ fn build_ui(app: &Application, opts: Command) {
         // (plain text, pango markup) per finalised utterance. The plain copy is
         // only there to measure the rolling window in characters.
         let mut line_history: Vec<(String, String)> = vec![];
+        let mut refined_hud_active = false;
         // How much of the running dictation stays on screen. Older utterances
         // drop off the front once the visible text passes this. Applies only to
         // the live transcript; the refined text shown after a session is never
@@ -771,6 +772,7 @@ fn build_ui(app: &Application, opts: Command) {
                         continue;
                     }
                     typing_pending = false;
+                    refined_hud_active = false;
                     window.set_visible(false);
                     window.queue_draw();
                     live_text.set_markup("");
@@ -780,6 +782,7 @@ fn build_ui(app: &Application, opts: Command) {
                 }
                 UiAction::ShowWindow => {
                     session_id = session_id.wrapping_add(1);
+                    refined_hud_active = false;
                     // Just don't ask, this is not an oversight!
                     // If the window is not toggled, on, off, on, it won't show the first time.
                     // This is somehow related to hiding the window in connect_realize.
@@ -820,6 +823,7 @@ fn build_ui(app: &Application, opts: Command) {
                 }
                 UiAction::Connected => {
                     line_history.clear();
+                    refined_hud_active = false;
                     live_text.set_markup("");
                     live_text.set_visible(false);
                 }
@@ -829,39 +833,40 @@ fn build_ui(app: &Application, opts: Command) {
                     }
                     let msg = glib::markup_escape_text(&msg);
                     window.set_visible(true);
-                    live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
-                    live_text.set_visible(true);
-                    status_label.set_markup("");
-                    status_label.set_visible(false);
+                    if refined_hud_active {
+                        status_label.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
+                        status_label.set_visible(true);
+                    } else {
+                        live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
+                        live_text.set_visible(true);
+                        status_label.set_markup("");
+                        status_label.set_visible(false);
+                    }
                     live_text.queue_draw();
                 }
-                UiAction::Refined(id, text) => {
+                UiAction::Refined(id, asr_plain, corrected) => {
                     if id != session_id {
                         continue;
                     }
-                    // Reconstruct raw plain text and original markup from line_history
-                    let raw_plain = line_history
-                        .iter()
-                        .map(|(p, _)| p.as_str())
-                        .collect::<Vec<&str>>()
-                        .join(" ");
                     let raw_markup = line_history
                         .iter()
                         .map(|(_, m)| m.as_str())
                         .collect::<Vec<&str>>()
                         .join(" ");
 
-                    let diff_ratio = string_difference_ratio(&raw_plain, &text);
-
-                    // Only update the live_text in HUD if refined text is significantly different (> 5% difference).
-                    // When updating, preserve original HUD confidence colors by mapping original word colors onto refined text.
-                    if diff_ratio > 0.05 || live_text.text().is_empty() {
-                        let orig_words = extract_colored_words(&raw_markup);
-                        let refined_markup = format_refined_markup(&text, &orig_words);
-                        live_text.set_markup(&refined_markup);
-                        live_text.queue_draw();
+                    let mut orig_words = extract_colored_words(&raw_markup);
+                    let asr_words = asr_plain.split_whitespace().count();
+                    if asr_words > 0 && orig_words.len() > asr_words {
+                        orig_words = orig_words.split_off(orig_words.len() - asr_words);
                     }
-                    if !text.trim().is_empty() {
+                    let refined_markup = format_refined_markup(&corrected, &orig_words);
+                    live_text.set_markup(&refined_markup);
+                    live_text.queue_draw();
+                    line_history.clear();
+                    line_history.push((corrected.clone(), refined_markup.clone()));
+                    refined_hud_active = true;
+                    let _ = asr_plain;
+                    if !corrected.trim().is_empty() {
                         live_text.set_visible(true);
                     }
 
@@ -966,6 +971,7 @@ fn format_refined_markup(refined_text: &str, original_words: &[ColoredWord]) -> 
     markup_parts.join(" ")
 }
 
+#[cfg(test)]
 fn levenshtein_distance(a: &[char], b: &[char]) -> usize {
     let mut costs: Vec<usize> = (0..=b.len()).collect();
     for (i, &ca) in a.iter().enumerate() {
@@ -984,6 +990,7 @@ fn levenshtein_distance(a: &[char], b: &[char]) -> usize {
     costs[b.len()]
 }
 
+#[cfg(test)]
 fn string_difference_ratio(a: &str, b: &str) -> f64 {
     let a_chars: Vec<char> = a.trim().chars().collect();
     let b_chars: Vec<char> = b.trim().chars().collect();
@@ -1000,7 +1007,12 @@ fn string_difference_ratio(a: &str, b: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::status_message_current;
+    use crate::keyboard::dictation_payload_for_test;
+
+    use super::{
+        extract_colored_words, format_refined_markup, status_message_current,
+        string_difference_ratio,
+    };
 
     #[test]
     fn stale_status_finding_is_dropped() {
@@ -1012,5 +1024,46 @@ mod tests {
             status_message_current(4, 4),
             "a finding for the current session is kept"
         );
+    }
+
+    #[test]
+    fn small_refine_edit_still_updates_hud_markup() {
+        let asr = "The quick brown fox jumps over the lazy dog and runs across the meadow before the sun sets on the horizon today.";
+        let corrected = "The quick brown fox jumps over the lazy dog and runs across the meadow before the sun sets on the horizon tonight.";
+        let ratio = string_difference_ratio(asr, corrected);
+        assert!(
+            ratio <= 0.05,
+            "fixture should stay under the old skip threshold (got {ratio})"
+        );
+        let mut markup = String::new();
+        for word in asr.split_whitespace() {
+            markup.push_str(&format!("<span color=\"#aabbcc\">{word}</span> "));
+        }
+        let orig = extract_colored_words(markup.trim_end());
+        let asr_words = asr.split_whitespace().count();
+        let mut orig_words = orig;
+        if asr_words > 0 && orig_words.len() > asr_words {
+            orig_words = orig_words.split_off(orig_words.len() - asr_words);
+        }
+        let refined_markup = format_refined_markup(corrected, &orig_words);
+        assert!(
+            refined_markup.contains("tonight"),
+            "HUD markup must show the refined token even when edit ratio is tiny"
+        );
+        assert!(
+            !refined_markup.contains(">today.<"),
+            "replaced ASR token must not remain in refined HUD markup"
+        );
+    }
+
+    #[test]
+    fn typing_payload_matches_corrected_plain() {
+        let corrected = "fix thats grammar now";
+        let payload = dictation_payload_for_test(corrected, false);
+        assert_eq!(payload, format!("{corrected} "));
+        assert_eq!(payload.trim(), corrected);
+        let submit_payload = dictation_payload_for_test(corrected, true);
+        assert_eq!(submit_payload.trim(), corrected);
+        assert!(!submit_payload.ends_with(' '));
     }
 }

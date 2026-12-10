@@ -295,6 +295,28 @@ fn clean_model_text(content: &str) -> Option<String> {
     }
 }
 
+pub(crate) struct FinalizedDictation {
+    pub asr_plain: String,
+    pub llm_heard: String,
+    pub corrected: String,
+    pub applied_note: Option<String>,
+}
+
+/// Bonsai refine, learned surfaces, then clear-grammar — same chain as typing.
+async fn finalize_dictation_line(asr_plain: &str) -> FinalizedDictation {
+    let llm_heard = refine_text_with_llm(asr_plain).await;
+    let learned =
+        crate::learning::load_learning_file(&crate::learning::learning_file_path());
+    let with_surfaces = crate::learning::apply_token_surfaces(&llm_heard, &learned);
+    let (corrected, applied_note) = crate::learning::apply_clear_grammar(&with_surfaces);
+    FinalizedDictation {
+        asr_plain: asr_plain.to_string(),
+        llm_heard,
+        corrected,
+        applied_note,
+    }
+}
+
 async fn refine_text_with_llm(raw_text: &str) -> String {
     let Some(job) = refine_job(raw_text) else {
         return raw_text.to_string();
@@ -370,18 +392,22 @@ pub fn spawn_virtual_keyboard(
                 continue;
             }
 
-            let heard = refine_text_with_llm(text).await;
-            let learned =
-                crate::learning::load_learning_file(&crate::learning::learning_file_path());
-            // Contextual surface, else the global pattern. One replacement.
-            let with_surfaces = crate::learning::apply_token_surfaces(&heard, &learned);
-            let (corrected, applied_note) = crate::learning::apply_clear_grammar(&with_surfaces);
+            let FinalizedDictation {
+                asr_plain,
+                llm_heard: heard,
+                corrected,
+                applied_note,
+            } = finalize_dictation_line(&text).await;
 
             // Show the refined text while it is being typed, so the user can see
             // what the LLM did without an extra keypress standing between
             // dictation and insertion.
             let _ = ui_sender
-                .send(UiAction::Refined(session_id, corrected.clone()))
+                .send(UiAction::Refined(
+                    session_id,
+                    asr_plain.clone(),
+                    corrected.clone(),
+                ))
                 .await;
 
             // Aim the text at the window the dictation was started from, then
@@ -563,6 +589,11 @@ fn prepare_payload(refined: &str, patterns: &[crate::learning::Pattern], submit:
 /// One line of dictation. Newlines become spaces so a refined transcript cannot
 /// press Enter on its own. Voice Notes gets no trailing space; the caller
 /// presses Enter after it. Every other window keeps a trailing space.
+#[cfg(test)]
+pub(crate) fn dictation_payload_for_test(text: &str, submit: bool) -> String {
+    dictation_payload(text, submit)
+}
+
 fn dictation_payload(text: &str, submit: bool) -> String {
     let flat = text.replace(['\n', '\r'], " ");
     let flat = flat.trim();

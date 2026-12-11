@@ -7,6 +7,8 @@ mod app;
 mod cli;
 mod hotkeys;
 mod keyboard;
+mod learning;
+mod lesson;
 mod util;
 mod waybar;
 

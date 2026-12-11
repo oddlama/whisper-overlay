@@ -14,6 +14,11 @@ import time
 import sys
 import threading
 
+# Client audio chunks can be hundreds of KB once the capture buffer coalesces.
+# 8 MiB is ~250s of 16 kHz s16le — anything larger is a desynced length prefix.
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+
+
 def send_message(sock, message):
     message_str = json.dumps(message)
     message_bytes = message_str.encode("utf-8")
@@ -21,20 +26,35 @@ def send_message(sock, message):
     sock.sendall(struct.pack("!I", message_length))
     sock.sendall(message_bytes)
 
+
+def recv_exact(sock, n):
+    """Read exactly n bytes. Returns None if the peer closes mid-frame."""
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
 def recv_message(sock):
-    length_bytes = sock.recv(4)
-    if not length_bytes or len(length_bytes) == 0:
+    length_bytes = recv_exact(sock, 4)
+    if not length_bytes:
         return None
     message_length = struct.unpack("!I", length_bytes)[0]
-    if message_length & 0x80000000 != 0:
-        # Raw audio data
-        message_length &= ~0x80000000
-        message_bytes = sock.recv(message_length)
+    is_audio = message_length & 0x80000000 != 0
+    message_length &= ~0x80000000
+    if message_length > MAX_MESSAGE_BYTES:
+        raise ValueError(f"message length {message_length} exceeds {MAX_MESSAGE_BYTES}")
+    message_bytes = recv_exact(sock, message_length)
+    if message_bytes is None:
+        return None
+    if is_audio:
         return message_bytes
-
-    message_bytes = sock.recv(message_length)
-    message_str = message_bytes.decode("utf-8")
-    return json.loads(message_str)
+    return json.loads(message_bytes.decode("utf-8"))
 
 class Client:
     def __init__(self, tag, conn):
@@ -44,6 +64,12 @@ class Client:
         self.mode = None
         self.is_true_client = False
         self.waiting = False
+        self.flushing = False
+        # Set once a "result" (or "flush_done") has gone out for this session,
+        # so the recorder thread and the flush watchdog cannot both send one.
+        self.result_sent = False
+        self.session_text_parts = []
+        self.session_segments = []
         self.queue = queue.Queue()
 
 clients = {}
@@ -72,6 +98,13 @@ def handle_client(conn, addr):
     try:
         logger.info(f'{tag} Connected to client')
         init = recv_message(conn)
+        if not isinstance(init, dict) or "mode" not in init:
+            # A bare TCP connect that closes without sending an init frame:
+            # recv_message returns None (or raw bytes). hud-stt-heal's liveness
+            # probe does exactly this every 30s, and subscripting it dumped a
+            # TypeError traceback into the journal on every pass.
+            logger.info(f'{tag} no init message, treating as a liveness probe')
+            return
         logger.info(f'{tag} Client requested mode {init["mode"]}')
         client.mode = init["mode"]
         client.is_true_client = init["mode"] == "stream"
@@ -100,6 +133,10 @@ def handle_client(conn, addr):
             with model_lock:
                 active_client = client
                 client.waiting = False
+                client.flushing = False
+                client.result_sent = False
+                client.session_text_parts = []
+                client.session_segments = []
                 refresh_status()
                 send_message(conn, dict(status="lock acquired"))
                 recorder.start()
@@ -131,11 +168,39 @@ def handle_client(conn, addr):
 
                         if "action" in msg and msg["action"] == "flush":
                             logger.info(f"{tag} flushing on client request")
+                            client.flushing = True
                             # input some silence
                             for i in range(10):
                                 recorder.feed_audio(bytes(1000))
                             recorder.stop()
                             logger.info(f"{tag} flushed")
+
+                            # Local patch: the recorder thread only emits the
+                            # final "result" if recorder.text() returns fresh
+                            # text after the flush. When the speaker paused
+                            # long enough for the last utterance to finalise
+                            # *before* releasing the key, no new text arrives,
+                            # so the client used to wait out its flush timeout
+                            # and drop the whole session. Watch for that case
+                            # and send the accumulated text ourselves.
+                            def finalize(client=client, tag=tag):
+                                deadline = time.monotonic() + 2.0
+                                while time.monotonic() < deadline:
+                                    if client.result_sent:
+                                        return
+                                    time.sleep(0.05)
+                                if client.result_sent:
+                                    return
+                                client.result_sent = True
+                                if client.session_text_parts:
+                                    full_text = " ".join(client.session_text_parts)
+                                    logger.info(f"{tag} flush watchdog sending result")
+                                    client.queue.put(dict(kind="result", text=full_text, segments=client.session_segments))
+                                else:
+                                    logger.info(f"{tag} flush watchdog: nothing transcribed")
+                                    client.queue.put(dict(kind="flush_done", text="", segments=[]))
+
+                            threading.Thread(target=finalize, daemon=True).start()
                             continue
                         else:
                             logger.info(f"{tag} error in recv: invalid message: {msg}")
@@ -235,8 +300,23 @@ if __name__ == "__main__":
                 if text == "":
                     continue
                 if active_client is not None:
-                    segments = [x._asdict() for x in segments]
-                    active_client.queue.put(dict(kind="result", text=text, segments=segments))
+                    seg_dicts = [x._asdict() for x in segments]
+                    active_client.session_text_parts.append(text.strip())
+                    active_client.session_segments.extend(seg_dicts)
+                    
+                    if getattr(active_client, "flushing", False):
+                        if getattr(active_client, "result_sent", False):
+                            continue
+                        active_client.result_sent = True
+                        full_text = " ".join(active_client.session_text_parts)
+                        active_client.queue.put(dict(kind="result", text=full_text, segments=active_client.session_segments))
+                    else:
+                        # Local patch: this is a *finalised* utterance, not a live
+                        # preview. Tagging it "realtime" made the overlay throw it
+                        # away on the next preview, so the HUD only ever showed the
+                        # sentence in progress. "utterance" lets the client commit
+                        # it to the visible history.
+                        active_client.queue.put(dict(kind="utterance", text=text, segments=seg_dicts))
         except (OSError, EOFError) as e:
             logger.info(f"recorder thread failed: {e}")
             return

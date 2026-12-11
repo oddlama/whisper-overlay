@@ -2,3 +2,6 @@
 result*
 .pre-commit-config.yaml
 /target/
+__pycache__/
+
+.superpowers/

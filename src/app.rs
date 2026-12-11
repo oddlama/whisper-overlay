@@ -22,7 +22,7 @@ use tokio_util::codec::LengthDelimitedCodec;
 
 use crate::cli::{Command, ConnectionOpts};
 use crate::hotkeys::HotkeyEvent;
-use crate::keyboard::spawn_virtual_keyboard;
+use crate::keyboard::{apply_local_dictation_repairs, spawn_virtual_keyboard};
 use crate::runtime;
 use crate::util::{recv_message, send_audio_data, send_message};
 
@@ -31,6 +31,103 @@ const APP_ID: &str = "org.oddlama.whisper-overlay";
 /// A grammar HUD line is shown only while its dictation session is still current.
 pub(crate) fn status_message_current(finding_session: u64, current_session: u64) -> bool {
     finding_session == current_session
+}
+
+/// Live ASR paint is skipped once the session result is in flight or refined text is showing.
+pub(crate) fn should_apply_live_model_result_to_hud(
+    refined_hud_active: bool,
+    typing_pending: bool,
+    kind: &str,
+) -> bool {
+    if kind == "result" {
+        return false;
+    }
+    !refined_hud_active && !typing_pending
+}
+
+/// Keep refine-and-type HUD updates tied to the session that queued typing, even if reconnect bumped `session_id`.
+pub(crate) fn refined_hud_session_accepted(
+    offered_session: u64,
+    current_session: u64,
+    typing_session_id: Option<u64>,
+) -> bool {
+    offered_session == current_session || typing_session_id == Some(offered_session)
+}
+
+/// Grammar findings must not replace the caption on `live_text` while refine or final HUD is active.
+pub(crate) fn status_message_on_live_text(
+    refined_hud_active: bool,
+    typing_pending: bool,
+) -> bool {
+    !refined_hud_active && !typing_pending
+}
+
+const LISTENING_CUE_MARKUP: &str =
+    "<span foreground=\"#6b7280\" size=\"smaller\"> listening</span>";
+const REFINING_CUE_MARKUP: &str =
+    "<span foreground=\"#6b7280\" size=\"smaller\"><i> refining</i></span>";
+
+fn dim_live_word_markup(markup: &str) -> String {
+    if markup.is_empty() {
+        return String::new();
+    }
+    format!("<span foreground=\"#9aa3af\">{markup}</span>")
+}
+
+fn hud_markup_with_local_dictation_fixes(markup: &str) -> String {
+    let trimmed = markup.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let orig_words = extract_colored_words(trimmed);
+    let plain = hud_plain_from_markup(trimmed);
+    let corrected = apply_local_dictation_repairs(&plain);
+    hud_markup_for_corrected(&corrected, &orig_words)
+}
+
+/// Held-key partials: committed history normal, in-flight tail dimmed; cue is markup-only (never typed).
+pub(crate) fn hud_markup_for_listening(history_markup: &str, live_markup: &str) -> String {
+    let history = hud_markup_with_local_dictation_fixes(history_markup);
+    let live = hud_markup_with_local_dictation_fixes(live_markup);
+    let mut out = String::new();
+    if !history.is_empty() {
+        out.push_str(&history);
+    }
+    if !live.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&dim_live_word_markup(&live));
+    }
+    if !history.is_empty() || !live.is_empty() {
+        out.push_str(LISTENING_CUE_MARKUP);
+    }
+    out
+}
+
+/// `result` already carries every session segment. Prepending `line_history` repeats them.
+pub(crate) fn hud_markup_for_result_preview(result_markup: &str) -> String {
+    hud_markup_for_refining_preview("", result_markup)
+}
+
+/// After `result`, before Bonsai: dim preview with fast phrase/glossary fixes — not full `dictation_corrected_plain`.
+pub(crate) fn hud_markup_for_refining_preview(history_markup: &str, session_markup: &str) -> String {
+    let history = hud_markup_with_local_dictation_fixes(history_markup);
+    let session = hud_markup_with_local_dictation_fixes(session_markup);
+    let mut body = String::new();
+    if !history.is_empty() {
+        body.push_str(&history);
+    }
+    if !session.is_empty() {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(&dim_live_word_markup(&session));
+    }
+    if body.is_empty() {
+        return REFINING_CUE_MARKUP.trim_start().to_string();
+    }
+    format!("{body}{REFINING_CUE_MARKUP}")
 }
 
 #[derive(Debug)]
@@ -627,6 +724,8 @@ fn build_ui(app: &Application, opts: Command) {
         // only there to measure the rolling window in characters.
         let mut line_history: Vec<(String, String)> = vec![];
         let mut refined_hud_active = false;
+        // Session that most recently queued refine-and-type; stays valid after ShowWindow bumps `session_id`.
+        let mut typing_session_id: Option<u64> = None;
         // How much of the running dictation stays on screen. Older utterances
         // drop off the front once the visible text passes this. Applies only to
         // the live transcript; the refined text shown after a session is never
@@ -697,22 +796,19 @@ fn build_ui(app: &Application, opts: Command) {
                             }
                             let keep = line_history.len() - start;
 
-                            let mut markup = line_history[keep..]
-                                .iter()
-                                .map(|(_, m)| m.as_str())
-                                .collect::<Vec<&str>>()
-                                .join(" ");
-                            if !markup.is_empty() && !line_markup.is_empty() {
-                                markup += " ";
-                            }
-                            markup += &line_markup;
-                            // The final "result" repeats every segment of the whole
-                            // session; re-rendering it would dump the entire
-                            // dictation into the HUD at once, ignoring the rolling
-                            // window. Leave the display alone -- the refined text
-                            // replaces it a moment later.
-                            if res.kind != "result" {
-                                live_text.set_markup(&markup);
+                            let paint_live = should_apply_live_model_result_to_hud(
+                                refined_hud_active,
+                                typing_pending,
+                                &res.kind,
+                            );
+                            if paint_live {
+                                let history_markup = line_history[keep..]
+                                    .iter()
+                                    .map(|(_, m)| m.as_str())
+                                    .collect::<Vec<&str>>()
+                                    .join(" ");
+                                let listening = hud_markup_for_listening(&history_markup, &line_markup);
+                                live_text.set_markup(&listening);
                                 if !line_plain.trim().is_empty() {
                                     live_text.set_visible(true);
                                     // The transcript is the panel. Drop the
@@ -726,7 +822,7 @@ fn build_ui(app: &Application, opts: Command) {
                                 // A finalised utterance: commit it so the next live
                                 // preview does not wipe it off the HUD.
                                 "utterance" => {
-                                    if !line_plain.trim().is_empty() {
+                                    if paint_live && !line_plain.trim().is_empty() {
                                         line_history.push((line_plain, line_markup));
                                     }
                                 }
@@ -738,6 +834,13 @@ fn build_ui(app: &Application, opts: Command) {
                                     }
                                     if !to_type.trim().is_empty() {
                                         typing_pending = true;
+                                        typing_session_id = Some(session_id);
+                                        let asr_plain = to_type.replace('\n', " ").trim().to_string();
+                                        if !asr_plain.is_empty() {
+                                            let preview = hud_markup_for_result_preview(&line_markup);
+                                            live_text.set_markup(&preview);
+                                            live_text.set_visible(true);
+                                        }
                                         if virtual_keyboard_sender
                                             .send((session_id, utterance_id, to_type))
                                             .await
@@ -768,11 +871,14 @@ fn build_ui(app: &Application, opts: Command) {
                     }
                 }
                 UiAction::HideWindow(id) => {
-                    if id.is_some_and(|id| id != session_id) {
+                    if id.is_some_and(|id| {
+                        !refined_hud_session_accepted(id, session_id, typing_session_id)
+                    }) {
                         continue;
                     }
                     typing_pending = false;
                     refined_hud_active = false;
+                    typing_session_id = None;
                     window.set_visible(false);
                     window.queue_draw();
                     live_text.set_markup("");
@@ -824,6 +930,7 @@ fn build_ui(app: &Application, opts: Command) {
                 UiAction::Connected => {
                     line_history.clear();
                     refined_hud_active = false;
+                    typing_session_id = None;
                     live_text.set_markup("");
                     live_text.set_visible(false);
                 }
@@ -833,19 +940,18 @@ fn build_ui(app: &Application, opts: Command) {
                     }
                     let msg = glib::markup_escape_text(&msg);
                     window.set_visible(true);
-                    if refined_hud_active {
-                        status_label.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
-                        status_label.set_visible(true);
-                    } else {
+                    if status_message_on_live_text(refined_hud_active, typing_pending) {
                         live_text.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
                         live_text.set_visible(true);
                         status_label.set_markup("");
                         status_label.set_visible(false);
+                    } else {
+                        status_label.set_markup(&format!("<span color='#4ab0fa'><b>{msg}</b></span>"));
+                        status_label.set_visible(true);
                     }
-                    live_text.queue_draw();
                 }
                 UiAction::Refined(id, asr_plain, corrected) => {
-                    if id != session_id {
+                    if !refined_hud_session_accepted(id, session_id, typing_session_id) {
                         continue;
                     }
                     let raw_markup = line_history
@@ -859,7 +965,7 @@ fn build_ui(app: &Application, opts: Command) {
                     if asr_words > 0 && orig_words.len() > asr_words {
                         orig_words = orig_words.split_off(orig_words.len() - asr_words);
                     }
-                    let refined_markup = format_refined_markup(&corrected, &orig_words);
+                    let refined_markup = hud_markup_for_corrected(&corrected, &orig_words);
                     live_text.set_markup(&refined_markup);
                     live_text.queue_draw();
                     line_history.clear();
@@ -908,6 +1014,72 @@ fn extract_colored_words(markup: &str) -> Vec<ColoredWord> {
         }
     }
     words
+}
+
+fn unescape_markup_text(text: &str) -> String {
+    text.replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn hud_plain_from_markup(markup: &str) -> String {
+    extract_colored_words(markup)
+        .into_iter()
+        .map(|w| unescape_markup_text(&w.text))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Confidence colors from ASR, but visible words always come from `corrected`.
+fn hud_markup_for_corrected(corrected: &str, original_words: &[ColoredWord]) -> String {
+    let default_color = "#e3e6eb";
+    let refined_tokens: Vec<&str> = corrected.split_whitespace().collect();
+    let orig_count = original_words.len();
+    refined_tokens
+        .iter()
+        .enumerate()
+        .map(|(i, token)| {
+            let pos = (i * orig_count.max(1)) / refined_tokens.len().max(1);
+            let color = if pos < orig_count {
+                &original_words[pos].color
+            } else {
+                default_color
+            };
+            format!(
+                "<span color=\"{color}\">{}</span>",
+                glib::markup_escape_text(token)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod markup_unescape_tests {
+    use super::{hud_markup_for_corrected, hud_plain_from_markup, unescape_markup_text, ColoredWord};
+
+    #[test]
+    fn hud_plain_unescapes_apostrophe_entities() {
+        assert_eq!(unescape_markup_text("That&apos;s"), "That's");
+    }
+
+    #[test]
+    fn corrected_glyphs_used_not_asr_eos_spans() {
+        let corrected =
+            "That's the exported tax, but in the graphical amateur interface the the HUD that I can see EOUS design and spelled EOUS.";
+        let orig_words: Vec<ColoredWord> = "That's EOS design spelled EOS"
+            .split_whitespace()
+            .map(|w| ColoredWord {
+                text: w.to_string(),
+                color: "#ff8800".to_string(),
+            })
+            .collect();
+        let hud = hud_markup_for_corrected(corrected, &orig_words);
+        assert_eq!(hud_plain_from_markup(&hud), corrected);
+        assert!(!hud.contains(">EOS<"));
+    }
 }
 
 fn format_refined_markup(refined_text: &str, original_words: &[ColoredWord]) -> String {
@@ -1007,12 +1179,141 @@ fn string_difference_ratio(a: &str, b: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::keyboard::dictation_payload_for_test;
+    use crate::keyboard::{dictation_corrected_plain, dictation_payload_for_test, polish_after_refine};
 
     use super::{
-        extract_colored_words, format_refined_markup, status_message_current,
-        string_difference_ratio,
+        extract_colored_words, format_refined_markup, hud_markup_for_corrected,
+        hud_markup_for_listening, hud_markup_for_refining_preview, hud_markup_for_result_preview,
+        hud_plain_from_markup,
+        refined_hud_session_accepted, should_apply_live_model_result_to_hud,
+        status_message_current, status_message_on_live_text, string_difference_ratio, ColoredWord,
     };
+
+    #[test]
+    fn refined_hud_accepts_typing_session_after_reconnect_bump() {
+        assert!(refined_hud_session_accepted(4, 5, Some(4)));
+        assert!(!refined_hud_session_accepted(3, 5, Some(4)));
+    }
+
+    #[test]
+    fn live_hud_ignores_late_partial_after_refined() {
+        assert!(!should_apply_live_model_result_to_hud(true, false, "utterance"));
+        let corrected = "spelling out EOUS";
+        let mut line_plain = corrected.to_string();
+        let partial = "spelling out EOS";
+        if should_apply_live_model_result_to_hud(true, false, "utterance") {
+            line_plain = partial.to_string();
+        }
+        assert_eq!(line_plain, corrected);
+    }
+
+    #[test]
+    fn live_hud_ignores_partial_while_refine_pending() {
+        assert!(!should_apply_live_model_result_to_hud(false, true, "utterance"));
+    }
+
+    #[test]
+    fn status_message_stays_off_live_text_while_refining_or_final() {
+        assert!(!status_message_on_live_text(true, false));
+        assert!(!status_message_on_live_text(false, true));
+        assert!(status_message_on_live_text(false, false));
+    }
+
+    #[test]
+    fn listening_caption_applies_phrase_and_glossary_not_in_payload() {
+        use crate::keyboard::apply_local_dictation_repairs;
+
+        let asr = "This is mutesting the pronunciation of EOUS design and Brock.";
+        let expected = apply_local_dictation_repairs(asr);
+
+        let mut markup = String::new();
+        for word in asr.split_whitespace() {
+            markup.push_str(&format!("<span color=\"#88ff88\">{word}</span> "));
+        }
+        let listening = hud_markup_for_listening("", markup.trim_end());
+        let plain = hud_plain_from_markup(&listening);
+        assert_eq!(plain, expected);
+        assert!(plain.contains("EOUS design"));
+        assert!(plain.contains("Grok"));
+        assert!(plain.contains("me testing"));
+        assert!(!plain.to_lowercase().contains("listening"));
+        assert!(listening.contains("listening"));
+
+        let refining = hud_markup_for_result_preview(markup.trim_end());
+        let refine_plain = hud_plain_from_markup(&refining);
+        assert_eq!(refine_plain, expected);
+        assert!(!refine_plain.to_lowercase().contains("refining"));
+
+        let payload = dictation_payload_for_test(&expected, false);
+        assert_eq!(payload.trim(), expected);
+        assert!(!payload.to_lowercase().contains("listening"));
+        assert!(!payload.to_lowercase().contains("refining"));
+    }
+
+    #[test]
+    fn listening_markup_differs_from_final_and_cue_not_in_payload() {
+        let history = "<span color=\"#ff0000\">hello</span>";
+        let live = "<span color=\"#00ff00\">world</span>";
+        let listening = hud_markup_for_listening(history, live);
+        assert!(listening.contains("listening"));
+        assert!(listening.contains("foreground=\"#9aa3af\""));
+        let plain = hud_plain_from_markup(&listening);
+        assert_eq!(plain, "hello world");
+        assert!(!plain.to_lowercase().contains("listening"));
+
+        let final_corrected = "hello world";
+        let orig: Vec<_> = "hello world"
+            .split_whitespace()
+            .map(|w| ColoredWord {
+                text: w.to_string(),
+                color: "#aabbcc".to_string(),
+            })
+            .collect();
+        let final_hud = hud_markup_for_corrected(final_corrected, &orig);
+        assert_eq!(hud_plain_from_markup(&final_hud), final_corrected);
+        assert_ne!(listening, final_hud);
+        let payload = dictation_payload_for_test(final_corrected, false);
+        assert_eq!(payload.trim(), final_corrected);
+        assert!(!payload.contains("listening"));
+    }
+
+    #[test]
+    fn result_before_refine_preview_is_not_full_dictation_corrected_plain() {
+        use crate::keyboard::apply_local_dictation_repairs;
+
+        let asr = "say EOS design";
+        let phrase_only = apply_local_dictation_repairs(&asr);
+        assert_eq!(phrase_only, "say EOUS design");
+        let session = "<span color=\"#aabbcc\">say</span> <span color=\"#aabbcc\">EOS</span> <span color=\"#aabbcc\">design</span>";
+        let preview = hud_markup_for_result_preview(session);
+        let doubled = hud_markup_for_refining_preview(session, session);
+        assert_ne!(hud_plain_from_markup(&preview), hud_plain_from_markup(&doubled));
+        assert!(preview.contains("refining"));
+        let plain = hud_plain_from_markup(&preview);
+        assert_eq!(plain, phrase_only);
+        assert!(!plain.to_lowercase().contains("refining"));
+        assert_ne!(plain, asr);
+
+        let llm = polish_after_refine(asr, asr);
+        let (corrected, _) = dictation_corrected_plain(&llm);
+        assert_eq!(corrected, phrase_only);
+        let orig: Vec<_> = asr
+            .split_whitespace()
+            .map(|w| ColoredWord {
+                text: w.to_string(),
+                color: "#aabbcc".to_string(),
+            })
+            .collect();
+        let final_hud = hud_markup_for_corrected(&corrected, &orig);
+        assert_eq!(hud_plain_from_markup(&final_hud), corrected);
+        assert!(!final_hud.contains("refining"));
+    }
+
+    #[test]
+    fn restart_eos_without_design_stays_eos() {
+        use crate::keyboard::apply_eous_design_phrase;
+        assert_eq!(apply_eous_design_phrase("restart EOS now"), "restart EOS now");
+    }
 
     #[test]
     fn stale_status_finding_is_dropped() {
@@ -1053,6 +1354,125 @@ mod tests {
         assert!(
             !refined_markup.contains(">today.<"),
             "replaced ASR token must not remain in refined HUD markup"
+        );
+    }
+
+    #[test]
+    fn hud_final_plain_matches_eous_design_spelled_eos_line() {
+        let asr = "My design name is going to be EOS design which is spelled EOS.";
+        let llm = polish_after_refine(asr, asr);
+        let (corrected, _) = dictation_corrected_plain(&llm);
+        assert_eq!(
+            corrected,
+            "My design name is going to be EOUS design which is spelled EOUS."
+        );
+        let mut markup = String::new();
+        for word in asr.split_whitespace() {
+            markup.push_str(&format!("<span color=\"#aabbcc\">{word}</span> "));
+        }
+        let mut orig_words = extract_colored_words(markup.trim_end());
+        let asr_words = asr.split_whitespace().count();
+        if asr_words > 0 && orig_words.len() > asr_words {
+            orig_words = orig_words.split_off(orig_words.len() - asr_words);
+        }
+        let hud = hud_markup_for_corrected(&corrected, &orig_words);
+        assert_eq!(hud_plain_from_markup(&hud), corrected);
+        assert!(
+            !hud.contains(">EOS design<") && !hud.contains(">EOS<"),
+            "HUD must not keep raw ASR EOS when typed line has EOUS"
+        );
+        assert_eq!(
+            dictation_payload_for_test(&corrected, false).trim(),
+            corrected
+        );
+    }
+
+    #[test]
+    fn hud_final_plain_matches_eous_design_corrected_line() {
+        let asr = "saying EOS design which is spelled EOUS";
+        let llm = polish_after_refine(asr, asr);
+        let (corrected, _) = dictation_corrected_plain(&llm);
+        assert_eq!(
+            corrected,
+            "saying EOUS design which is spelled EOUS"
+        );
+        let mut markup = String::new();
+        for word in asr.split_whitespace() {
+            markup.push_str(&format!("<span color=\"#aabbcc\">{word}</span> "));
+        }
+        let mut orig_words = extract_colored_words(markup.trim_end());
+        let asr_words = asr.split_whitespace().count();
+        if asr_words > 0 && orig_words.len() > asr_words {
+            orig_words = orig_words.split_off(orig_words.len() - asr_words);
+        }
+        let hud = hud_markup_for_corrected(&corrected, &orig_words);
+        assert_eq!(hud_plain_from_markup(&hud), corrected);
+        assert!(hud.contains("EOUS"));
+        assert!(
+            !hud.contains(">EOS design<") && !hud.contains(">EOS<"),
+            "HUD must not keep raw ASR EOS when typed line has EOUS"
+        );
+        assert_eq!(
+            dictation_payload_for_test(&corrected, false).trim(),
+            corrected
+        );
+    }
+
+    #[test]
+    fn hud_plain_matches_exported_tax_screenshot_line() {
+        use crate::keyboard::apply_eous_design_phrase;
+        let asr = "That's the exported tax, but in the graphical amateur interface the the HUD that I can see EOS design and spelled EOS.";
+        let corrected = apply_eous_design_phrase(asr);
+        let expected = "That's the exported tax, but in the graphical amateur interface the the HUD that I can see EOUS design and spelled EOUS.";
+        assert_eq!(corrected, expected);
+        let mut markup = String::new();
+        for word in asr.split_whitespace() {
+            markup.push_str(&format!("<span color=\"#88ff88\">{word}</span> "));
+        }
+        let mut orig_words = extract_colored_words(markup.trim_end());
+        let asr_words = asr.split_whitespace().count();
+        if asr_words > 0 && orig_words.len() > asr_words {
+            orig_words = orig_words.split_off(orig_words.len() - asr_words);
+        }
+        let hud = hud_markup_for_corrected(&corrected, &orig_words);
+        assert_eq!(hud_plain_from_markup(&hud), corrected);
+        assert!(corrected.contains("EOUS design") && corrected.contains("spelled EOUS"));
+        assert!(!hud.contains(">EOS design<") && !hud.contains(">EOS<") && !hud.contains(">EOS.</span>"));
+        assert_eq!(dictation_payload_for_test(&corrected, false).trim(), corrected);
+        if should_apply_live_model_result_to_hud(true, false, "utterance") {
+            panic!("late raw partial must not repaint after refined HUD");
+        }
+    }
+
+    #[test]
+    fn hud_plain_matches_screenshot_eous_dictation_line() {
+        let asr = "This is me dictating the word eos design and spelling out EOS.";
+        let llm = polish_after_refine(asr, asr);
+        let (corrected, _) = dictation_corrected_plain(&llm);
+        assert!(corrected.contains("EOUS design") && corrected.contains("spelling out EOUS"));
+        let mut markup = String::new();
+        for word in asr.split_whitespace() {
+            markup.push_str(&format!("<span color=\"#88ff88\">{word}</span> "));
+        }
+        let mut orig_words = extract_colored_words(markup.trim_end());
+        let asr_words = asr.split_whitespace().count();
+        if asr_words > 0 && orig_words.len() > asr_words {
+            orig_words = orig_words.split_off(orig_words.len() - asr_words);
+        }
+        let raw_markup = orig_words
+            .iter()
+            .map(|w| format!("<span color=\"{}\">{}</span>", w.color, w.text))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut orig_words = extract_colored_words(&raw_markup);
+        if asr_words > 0 && orig_words.len() > asr_words {
+            orig_words = orig_words.split_off(orig_words.len() - asr_words);
+        }
+        let hud = hud_markup_for_corrected(&corrected, &orig_words);
+        assert_eq!(hud_plain_from_markup(&hud), corrected);
+        assert!(
+            !hud.contains(">eos<") && !hud.contains(">EOS<"),
+            "finished HUD must show EOUS tokens, not raw eos/EOS"
         );
     }
 

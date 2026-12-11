@@ -129,9 +129,13 @@ pub(crate) fn apply_token_surfaces(text: &str, file: &LearningFile) -> String {
             let prev = neighbor_core(&cores, index, -1);
             let next = neighbor_core(&cores, index, 1);
             if let Some(surface) = surface_for_token(core, prev, next, file) {
-                out.push_str(prefix);
-                out.push_str(&surface);
-                out.push_str(suffix);
+                if letter_cores_hearing_guard(core, &surface) {
+                    out.push_str(token);
+                } else {
+                    out.push_str(prefix);
+                    out.push_str(&surface);
+                    out.push_str(suffix);
+                }
             } else {
                 out.push_str(token);
             }
@@ -1044,6 +1048,7 @@ pub(crate) fn apply_clear_grammar(text: &str) -> (String, Option<String>) {
     fix_missing_apostrophes(&mut words, &mut edits);
     fix_context_contractions(&mut words, &mut edits);
     fix_their_there(&mut words, &mut edits);
+    fix_existential_comparative(&mut words, &mut edits);
     fix_agreement(&mut words, &mut edits);
     fix_articles(&mut words, &mut edits);
     let corrected = join_grammar_words(&leading, &words);
@@ -1350,10 +1355,78 @@ fn fix_their_there(words: &mut [GrammarWord], edits: &mut Vec<(String, String)>)
     }
 }
 
+fn is_comparative_predicate(word: &str) -> bool {
+    matches!(
+        word,
+        "smarter"
+            | "better"
+            | "faster"
+            | "clearer"
+            | "easier"
+            | "harder"
+            | "stronger"
+            | "simpler"
+            | "worse"
+            | "nicer"
+            | "safer"
+    )
+}
+
+fn is_degree_word(word: &str) -> bool {
+    matches!(word, "a" | "lot" | "much" | "far" | "bit" | "little" | "more")
+}
+
+fn is_predicate_follower(word: &str) -> bool {
+    matches!(
+        word,
+        "with" | "than" | "when" | "if" | "as" | "to" | "for" | "and" | "or" | "but" | "about"
+            | "at" | "in" | "on" | "of" | "now"
+    )
+}
+
+/// "There should be a lot smarter" has no noun. "There should be a better way" does.
+fn fix_existential_comparative(words: &mut [GrammarWord], edits: &mut Vec<(String, String)>) {
+    let mut index = 0;
+    while index + 2 < words.len() {
+        let first = words[index].core.to_lowercase();
+        let second = words[index + 1].core.to_lowercase();
+        let third = words[index + 2].core.to_lowercase();
+        if !matches!(first.as_str(), "there" | "their") || second != "should" || third != "be" {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 3;
+        while cursor < words.len() && is_degree_word(&words[cursor].core.to_lowercase()) {
+            cursor += 1;
+        }
+        if cursor >= words.len() || !is_comparative_predicate(&words[cursor].core.to_lowercase()) {
+            index += 1;
+            continue;
+        }
+        if let Some(next) = words.get(cursor + 1).map(|word| word.core.to_lowercase()) {
+            if !is_predicate_follower(&next) {
+                index += 1;
+                continue;
+            }
+        }
+        let cased = apply_first_cap(&words[index].core, "it");
+        push_core_edit(&mut words[index], cased, edits);
+        index = cursor + 1;
+    }
+}
+
+fn is_modal(next: &str) -> bool {
+    matches!(
+        next,
+        "should" | "would" | "could" | "can" | "will" | "must" | "may" | "might" | "shall"
+    )
+}
+
 fn takes_their(next: &str) -> bool {
     !next.is_empty()
         && !is_determiner(next)
         && !is_copula(next)
+        && !is_modal(next)
         && !its_predicate(next)
         && !next.ends_with("ing")
 }
@@ -1696,6 +1769,39 @@ fn correction_kind(kind: &str) -> Option<CorrectionKind> {
     }
 }
 
+fn glossary_names_path() -> PathBuf {
+    if let Ok(path) = std::env::var("WHISPER_OVERLAY_GLOSSARY") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    let config = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".config")
+        });
+    config.join("whisper-overlay").join("glossary.txt")
+}
+
+fn preferred_is_glossary_name(preferred: &str) -> bool {
+    let Some(core) = letter_core(preferred) else {
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(glossary_names_path()) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let line = line.trim();
+        !line.is_empty()
+            && !line.starts_with('#')
+            && line.split_whitespace().count() == 1
+            && line.len() >= 4
+            && line.chars().all(|c| c.is_ascii_alphabetic())
+            && line.eq_ignore_ascii_case(core)
+    })
+}
+
 fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairFate {
     let Some(kind) = correction_kind(kind) else {
         return PairFate::Drop;
@@ -1725,6 +1831,9 @@ fn judge_pair(original: &str, preferred: &str, kind: &str, now_ms: u64) -> PairF
     }
     if left.chars().count() < MIN_TOKEN_LEN || right.chars().count() < MIN_TOKEN_LEN {
         return PairFate::Quarantine("short-token-spelling-pair");
+    }
+    if preferred_is_glossary_name(preferred) {
+        return PairFate::Accept;
     }
     let score = similarity(&left, &right);
     let (chain, burst) = note_spelling_attempt(now_ms, &left, &right);
@@ -1893,6 +2002,54 @@ fn letter_core(token: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// One letter core is a strict prefix of the other (case-insensitive). Same
+/// length or non-letters are not a match.
+pub(crate) fn letter_cores_strict_prefix_extension(left: &str, right: &str) -> bool {
+    let (Some(left), Some(right)) = (
+        letter_core(left).map(|core| core.to_ascii_lowercase()),
+        letter_core(right).map(|core| core.to_ascii_lowercase()),
+    ) else {
+        return false;
+    };
+    if left.len() == right.len() {
+        return false;
+    }
+    if left.len() < right.len() {
+        right.starts_with(&left)
+    } else {
+        left.starts_with(&right)
+    }
+}
+
+/// Folds EOS/EOUS-style endings so Bonsai dropping internal letters lines up.
+fn letter_core_acoustic_fold(core: &str) -> Option<String> {
+    let lower = letter_core(core)?.to_ascii_lowercase();
+    if lower.len() >= 4 && lower.ends_with("ous") {
+        let mut folded = lower[..lower.len() - 3].to_string();
+        folded.push_str("os");
+        Some(folded)
+    } else {
+        Some(lower)
+    }
+}
+
+/// True when the heard and preferred forms differ only by prefix extension or
+/// an EOS/EOUS-style folded spelling, not a full rewrite like grock→grok.
+pub(crate) fn letter_cores_hearing_guard(left: &str, right: &str) -> bool {
+    if letter_cores_strict_prefix_extension(left, right) {
+        return true;
+    }
+    let (Some(fold_left), Some(fold_right)) =
+        (letter_core_acoustic_fold(left), letter_core_acoustic_fold(right))
+    else {
+        return false;
+    };
+    fold_left == fold_right
+        && !letter_core(left)
+            .zip(letter_core(right))
+            .is_some_and(|(l, r)| l.eq_ignore_ascii_case(r))
 }
 
 fn note_spelling_attempt(now_ms: u64, original: &str, preferred: &str) -> (bool, bool) {
@@ -2112,6 +2269,33 @@ pub(crate) fn sample_file_quarantine_grock_global_and_contextual_grok() -> Learn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letter_cores_eos_eous_use_hearing_guard() {
+        assert!(letter_cores_hearing_guard("EOS", "eous"));
+        assert!(letter_cores_hearing_guard("EOUS", "EOS"));
+        assert!(!letter_cores_hearing_guard("grock", "Grok"));
+    }
+
+    #[test]
+    fn prefix_surface_eos_to_eous_does_not_apply_on_eos() {
+        let mut patterns = BTreeMap::new();
+        patterns.insert("eos".into(), "eous".into());
+        let file = LearningFile {
+            patterns,
+            ..LearningFile::default()
+        };
+        assert_eq!(
+            apply_token_surfaces("Restart EOS now", &file),
+            "Restart EOS now"
+        );
+    }
+
+    #[test]
+    fn non_prefix_spelling_surface_still_applies() {
+        let file = sample_file_quarantine_grock_global_and_contextual_grok();
+        assert_eq!(apply_token_surfaces("fix teh cup", &file), "fix tea cup");
+    }
 
     #[test]
     fn replaces_grock_and_not_grocking() {
@@ -2469,6 +2653,44 @@ mod tests {
         assert_eq!(text, "that's");
         let (text, _) = apply_clear_grammar("maybe thats fine");
         assert_eq!(text, "maybe that's fine");
+    }
+
+    #[test]
+    fn clear_grammar_there_should_be_comparative() {
+        let (text, _) = apply_clear_grammar(
+            "There should be a lot smarter with learning as it goes on.",
+        );
+        assert_eq!(
+            text,
+            "It should be a lot smarter with learning as it goes on."
+        );
+        let (text, _) = apply_clear_grammar("Their should be a lot smarter with practice.");
+        assert_eq!(text, "It should be a lot smarter with practice.");
+        let (text, _) = apply_clear_grammar("There should be a better way.");
+        assert_eq!(text, "There should be a better way.");
+    }
+
+    #[test]
+    fn glossary_name_correction_is_kept_when_letters_differ() {
+        let dir = std::env::temp_dir().join(format!(
+            "whisper-glossary-name-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let glossary = dir.join("glossary.txt");
+        std::fs::write(&glossary, "Grok\nEOUS\n").unwrap();
+        std::env::set_var("WHISPER_OVERLAY_GLOSSARY", &glossary);
+        let decision = decide_lesson("say xxxx please", "say Grok please", 1);
+        assert!(decision.patterns.iter().any(|pattern| {
+            pattern.key.eq_ignore_ascii_case("xxxx") && pattern.surface == "Grok"
+        }));
+        std::env::remove_var("WHISPER_OVERLAY_GLOSSARY");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
